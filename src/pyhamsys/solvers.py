@@ -563,8 +563,9 @@ def solve_ivp_symp(
     times = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
     t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
 
+    t_out: NDArray[np.float64]
     if store_trajectory:
-        t_out = np.empty(t_eval_pts.shape, dtype=np.float64)
+        t_out = np.empty(len(t_eval_pts), dtype=np.float64)
         y_out = np.empty(y_.shape + t_out.shape, dtype=to_numpy(y_).dtype)
         y_out[:] = np.nan
         eval_indices = _match_eval_indices(times, t_eval_pts)
@@ -956,8 +957,9 @@ def solve_ivp_sympext(
     t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
 
     host_dtype = np.complex128 if hs._complex else np.float64
+    t_out: NDArray[np.float64]
     if store_trajectory:
-        t_out = np.empty(t_eval_pts.shape, dtype=np.float64)
+        t_out = np.empty(len(t_eval_pts), dtype=np.float64)
         y_out = np.empty((y_.size,) + t_out.shape, dtype=host_dtype)
         y_out[:] = np.nan
         eval_indices = _match_eval_indices(times, t_eval_pts)
@@ -1116,8 +1118,9 @@ def solve_ivp_symp_implicit(
     times = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
     t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
 
+    t_out: NDArray[np.float64]
     if store_trajectory:
-        t_out = np.empty(t_eval_pts.shape, dtype=np.float64)
+        t_out = np.empty(len(t_eval_pts), dtype=np.float64)
         y_out = np.empty(y_.shape + t_out.shape, dtype=dtype)
         y_out[:] = np.nan
         eval_indices = _match_eval_indices(times, t_eval_pts)

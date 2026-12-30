@@ -26,7 +26,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 import inspect
 import logging
@@ -198,19 +198,23 @@ def _match_eval_indices(times: NDArray[np.float64], t_eval: NDArray[np.float64])
 
 
 def _build_explicit_integrator(
-    solver: str | SymplecticIntegrator, step: float
+    solver: str | SymplecticIntegrator | ImplicitSymplecticIntegrator, step: float
 ) -> SymplecticIntegrator:
+    if isinstance(solver, ImplicitSymplecticIntegrator):
+        raise TypeError("ImplicitSymplecticIntegrator cannot be used as an explicit splitting integrator.")
     if isinstance(solver, SymplecticIntegrator):
         return solver.with_step(step)
     return SymplecticIntegrator(solver, step)
 
 
 def _build_implicit_integrator(
-    solver: str | ImplicitSymplecticIntegrator,
+    solver: str | SymplecticIntegrator | ImplicitSymplecticIntegrator,
     step: float,
     tol: float,
     max_iter: int,
 ) -> ImplicitSymplecticIntegrator:
+    if isinstance(solver, SymplecticIntegrator):
+        raise TypeError("SymplecticIntegrator cannot be used as an implicit Gauss-Legendre integrator.")
     if isinstance(solver, ImplicitSymplecticIntegrator):
         return solver.with_step(step)
     return ImplicitSymplecticIntegrator(solver, step, tol=tol, max_iter=max_iter)
@@ -348,9 +352,11 @@ class _EventTracker:
             else:
                 self.t_events[idx].append(t_ev)
                 self.y_events[idx].append(y_ev)
-            if self.terminal_counts[idx] is not None:
-                self.terminal_counts[idx] -= 1
-                if self.terminal_counts[idx] <= 0:
+            rem = self.terminal_counts[idx]
+            if rem is not None:
+                rem -= 1
+                self.terminal_counts[idx] = rem
+                if rem <= 0:
                     triggered_terminal = True
                     if terminal_s is None:
                         terminal_s = s_root
@@ -466,7 +472,7 @@ class Parameters:
     diss: float | None = None
     progress: bool = False
     if TYPE_CHECKING:
-        logger: _DisplayLogger
+        logger: _DisplayLogger = field(init=False)
 
     def __post_init__(self):
         self.logger = _DisplayLogger(self.display)
@@ -543,14 +549,16 @@ def solve_ivp_symp(
     if not is_immutable_array(y_):
         y_ = y_.copy()
 
-    has_proc = integrator.processor is not None
-    if has_proc:
-        y_kernel = integrator.processor(step_, t0, y_)
+    proc = integrator.processor
+    proc_inv = integrator.processor_inv
+    has_proc = proc is not None and proc_inv is not None
+    if proc is not None and proc_inv is not None:
+        y_kernel = proc(step_, t0, y_)
     else:
         y_kernel = y_
 
     def _to_physical(t_val: float, y_k):
-        return integrator.processor_inv(step_, t_val, y_k) if has_proc else y_k
+        return proc_inv(step_, t_val, y_k) if proc_inv is not None else y_k
 
     times = np.linspace(t0, tf, nstep + 1)
     if t_eval_arr is None:
@@ -577,8 +585,8 @@ def solve_ivp_symp(
 
         def _substep_symp(dt_sub: float, t_start: float, y_k_start):
             y_copy = y_k_start if is_immutable_array(y_k_start) else y_k_start.copy()
-            if has_proc:
-                y_phys_start = integrator.processor_inv(step_, t_start, y_copy)
+            if has_proc and proc_inv is not None:
+                y_phys_start = proc_inv(step_, t_start, y_copy)
                 sub_integ = integrator.with_step(dt_sub)
                 return sub_integ._integrate_onestep(t_start, y_phys_start, chi, chi_star)[1]
             sub_integ = integrator.with_step(dt_sub)
@@ -599,6 +607,7 @@ def solve_ivp_symp(
 
             if store_trajectory:
                 while count < n_eval_pts and eval_indices[count] == step_idx:
+                    assert y_phys is not None
                     t_target = float(t_eval_arr[count])
                     dt_delta = t_target - t_val
                     if exact_t_eval and abs(dt_delta) > 1e-14:
@@ -715,7 +724,7 @@ def solve_ivp_sympext(
     custom_coupling = hasattr(hs, 'coupling') and callable(hs.coupling)
 
     # Precompute coupling and dissipation coefficients once per unique stage step h
-    stage_cache = {}
+    stage_cache: dict[float, tuple[float, float, complex, float, float]] = {}
 
     def _get_stage_factors(h: float):
         factors = stage_cache.get(h)
@@ -764,10 +773,10 @@ def solve_ivp_sympext(
             dq_new = c_val * dq - s_val * dp
             dp_new = s_val * dq + c_val * dp
             if immutable:
-                parts = (sq + dq_new, sp + dp_new, sq - dq_new, sp - dp_new)
+                parts_pq = [sq + dq_new, sp + dp_new, sq - dq_new, sp - dp_new]
                 if buf.size > two_m:
-                    parts = parts + (buf[two_m:],)
-                return xp.concatenate(parts)
+                    parts_pq.append(buf[two_m:])
+                return xp.concatenate(parts_pq)
             buf[:half_m] = sq + dq_new
             buf[half_m:m] = sp + dp_new
             buf[m:m + half_m] = sq - dq_new
@@ -779,10 +788,10 @@ def solve_ivp_sympext(
             sz = 0.5 * (z1 + z2)
             dz = e_val * (0.5 * (z1 - z2))
             if immutable:
-                parts = (sz + dz, sz - dz)
+                parts_psi = [sz + dz, sz - dz]
                 if buf.size > two_m:
-                    parts = parts + (buf[two_m:],)
-                return xp.concatenate(parts)
+                    parts_psi.append(buf[two_m:])
+                return xp.concatenate(parts_psi)
             buf[:m] = sz + dz
             buf[m:two_m] = sz - dz
             return buf
@@ -794,10 +803,10 @@ def solve_ivp_sympext(
         dist = float(to_numpy(xp.linalg.norm(y1 - y2)))
         avg = 0.5 * (y1 + y2)
         if immutable:
-            parts = (avg, avg)
+            parts_mid = [avg, avg]
             if y.size > two_m:
-                parts = parts + (y[two_m:],)
-            return xp.concatenate(parts), dist
+                parts_mid.append(y[two_m:])
+            return xp.concatenate(parts_mid), dist
         y[:m] = avg
         y[m:two_m] = avg
         return y, dist
@@ -815,10 +824,11 @@ def solve_ivp_sympext(
         if immutable:
             z1 = buf[:m]
             z2 = buf[m:two_m]
-            parts = (up * z1 + um * z2, um * z1 + up * z2)
+            parts_diss = [up * z1 + um * z2, um * z1 + up * z2]
             if buf.size > two_m:
-                parts = parts + (buf[two_m:],)
-            return xp.concatenate(parts)
+                parts_diss.append(buf[two_m:])
+            return xp.concatenate(parts_diss)
+        assert _z1_scratch is not None
         _z1_scratch[:] = buf[:m]
         z2 = buf[m:two_m]
         buf[:m] = up * _z1_scratch + um * z2
@@ -1014,10 +1024,10 @@ def solve_ivp_sympext(
                     mu_, _success = _refine_mu(t_val, y_[:end_idx])
                     if _success:
                         if immutable:
-                            parts = (y_[:m] + mu_, y_[m:two_m] - mu_)
+                            parts_pre = [y_[:m] + mu_, y_[m:two_m] - mu_]
                             if check_energy_:
-                                parts = parts + (y_[two_m:],)
-                            y_ = xp.concatenate(parts)
+                                parts_pre.append(y_[two_m:])
+                            y_ = xp.concatenate(parts_pre)
                         else:
                             y_[:m] += mu_
                             y_[m:two_m] -= mu_
@@ -1028,10 +1038,10 @@ def solve_ivp_sympext(
                     y_, _dist = _midpoint(y_)
                 elif _projection == 'symmetric':
                     if immutable:
-                        parts = (y_[:m] + mu_, y_[m:two_m] - mu_)
+                        parts_post = [y_[:m] + mu_, y_[m:two_m] - mu_]
                         if check_energy_:
-                            parts = parts + (y_[two_m:],)
-                        y_ = xp.concatenate(parts)
+                            parts_post.append(y_[two_m:])
+                        y_ = xp.concatenate(parts_post)
                     else:
                         y_[:m] += mu_
                         y_[m:two_m] -= mu_

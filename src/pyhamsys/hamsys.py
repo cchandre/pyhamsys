@@ -33,7 +33,7 @@ from functools import partial
 import logging
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, cast
 
 import numpy as xp
 from numpy.typing import ArrayLike
@@ -282,12 +282,14 @@ class HamSys:
             if sp.simplify(sp.diff(h_expr, q_sym, p_sym)) == 0 and sp.diff(dq_expr, t) == 0:
                 dT_dp_fn = sp.lambdify((p_sym,), dq_expr, modules='numpy')
                 dV_dq_fn = sp.lambdify((t, q_sym), sp.diff(h_expr, q_sym), modules='numpy')
-                dV_dt_fn = None
+                dV_dt_fn: Callable | None = None
                 if self._time_dependent and check_energy:
                     dV_dt_raw = sp.lambdify((t, q_sym), sp.diff(h_expr, t), modules='numpy')
 
-                    def dV_dt_fn(t_val, q_val):
+                    def _dV_dt_vec(t_val, q_val):
                         return float(xp.sum(xp.asarray(dV_dt_raw(t_val, q_val), dtype=xp.float64)))
+
+                    dV_dt_fn = _dV_dt_vec
                 self.set_separable_splitting(
                     lambda p_val: xp.broadcast_to(xp.asarray(dT_dp_fn(p_val), dtype=xp.float64), p_val.shape),
                     lambda t_val, q_val: xp.broadcast_to(
@@ -347,16 +349,18 @@ class HamSys:
         if is_separable:
             dT_dp_raw = sp.lambdify(p, list(grad_p), modules='numpy')
             dV_dq_raw = sp.lambdify((t, *q), list(grad_q), modules='numpy')
-            dV_dt_fn = None
+            dV_dt_fn_std: Callable | None = None
             if self._time_dependent and check_energy:
                 dV_dt_raw = sp.lambdify((t, *q), sp.diff(h_expr, t), modules='numpy')
 
-                def dV_dt_fn(t_val, q_val):
+                def _dV_dt_std(t_val, q_val):
                     return xp.asarray(dV_dt_raw(t_val, *q_val)).item()
+
+                dV_dt_fn_std = _dV_dt_std
             self.set_separable_splitting(
                 lambda p_val: xp.asarray(dT_dp_raw(*p_val), dtype=xp.float64).ravel(),
                 lambda t_val, q_val: xp.asarray(dV_dq_raw(t_val, *q_val), dtype=xp.float64).ravel(),
-                dV_dt=dV_dt_fn,
+                dV_dt=dV_dt_fn_std,
             )
 
         if compute_jacobian:
@@ -463,6 +467,7 @@ class HamSys:
 
             def _obs(t_val: float, y_state, k_val: float | None = None):
                 y_h = to_numpy(y_state)
+                k_v: float | None
                 if has_k_in_state:
                     k_v = float(y_h[-1])
                     y_phys = y_h[:-1]
@@ -891,7 +896,7 @@ class HamSys:
                     flat[f'params__{k}'] = xp.asarray(v if v is not None else "")
                 for k, v in results.items():
                     flat[f'results__{k}'] = xp.asarray(v)
-                xp.savez(save_path, **flat)
+                cast(Any, xp.savez)(save_path, **flat)
             logger = getattr(params, 'logger', None)
             if logger:
                 logger.info(f"Results successfully saved to {save_path}")

@@ -25,7 +25,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 import math
 import re
 from typing import Any
@@ -68,14 +68,14 @@ def chi_potential(
 
     Matches `SymplecticIntegrator._integrate_onestep`, which passes `t + h` to `chi`.
     """
-    if k is not None and dvdt is None:
-        raise ValueError("If k is provided, dvdt must also be provided.")
     if dvdx is None:
         raise ValueError("dvdx function must be provided.")
     x_new = x + h * p
     p_new = p - h * dvdx(t, x_new)
     if k is None:
         return t, x_new, p_new
+    if dvdt is None:
+        raise ValueError("If k is provided, dvdt must also be provided.")
     return t, x_new, p_new, k - h * dvdt(t, x_new)
 
 
@@ -93,14 +93,14 @@ def chi_potential_star(
 
     Matches `SymplecticIntegrator._integrate_onestep`, which passes `t` to `chi_star`.
     """
-    if k is not None and dvdt is None:
-        raise ValueError("If k is provided, dvdt must also be provided.")
     if dvdx is None:
         raise ValueError("dvdx function must be provided.")
     p_new = p - h * dvdx(t, x)
     x_new = x + h * p_new
     if k is None:
         return t + h, x_new, p_new
+    if dvdt is None:
+        raise ValueError("If k is provided, dvdt must also be provided.")
     return t + h, x_new, p_new, k - h * dvdt(t, x)
 
 
@@ -136,7 +136,7 @@ def make_separable_chi(
         q, p, k, has_k = _split_state(y)
         q_new = q + h * xp.asarray(dT_dp(p))
         p_new = p - h * xp.asarray(dV_dq(t, q_new))
-        if has_k:
+        if has_k and dV_dt is not None:
             k_new = k - h * xp.reshape(xp.asarray(dV_dt(t, q_new)), ())
             return xp.concatenate((q_new, p_new, xp.reshape(k_new, (1,))))
         return xp.concatenate((q_new, p_new))
@@ -146,7 +146,7 @@ def make_separable_chi(
         q, p, k, has_k = _split_state(y)
         p_new = p - h * xp.asarray(dV_dq(t, q))
         q_new = q + h * xp.asarray(dT_dp(p_new))
-        if has_k:
+        if has_k and dV_dt is not None:
             k_new = k - h * xp.asarray(dV_dt(t, q))
             k_new = xp.reshape(k_new, ())
             return xp.concatenate((q_new, p_new, xp.reshape(k_new, (1,))))
@@ -248,7 +248,7 @@ class SymplecticIntegrator:
         step: float,
         processor: Callable | None = None,
         processor_inv: Callable | None = None,
-        _alpha_s: Sequence[float] | None = None,
+        _alpha_s: ArrayLike | None = None,
     ) -> None:
         if (processor is None) != (processor_inv is None):
             raise ValueError("Both 'processor' and 'processor_inv' must be provided together.")
@@ -510,7 +510,7 @@ class ImplicitSymplecticIntegrator:
         is_complex = np.iscomplexobj(y)
         dtype = np.complex128 if is_complex else np.float64
         f0 = np.asarray(y_dot(t, y), dtype=dtype).ravel()
-        K = np.tile(f0, (s, 1))
+        K: NDArray[Any] = np.tile(f0, (s, 1))
 
         # 1) Fast fixed-point iteration first (optimal for non-stiff steps)
         converged = False

@@ -8,7 +8,7 @@
 
 | Guide | Contents |
 |---|---|
-| **[Overview & Foundations](index.md)** | Mathematical conventions (`pq`, `psi`, extended $(t, k)$), installation, quickstart |
+| **[Overview & Foundations](index.md)** | Mathematical conventions (`pq`, `psi`, extended $`(t, k)`$), installation, quickstart |
 | **[Symplectic Integrators](integrators.md)** | Complete method catalog, operator ordering, separable splittings, extended phase space, Gauss–Legendre (`IM2`/`GL4`/`GL6`), correctors, and selection guide |
 | **[User Guide & Tutorials](guide.md)** | Symbolic derivation, events & Poincaré sections, backward integration, streaming, Lyapunov spectra, ensembles, plotting, diagnostics, and 5 worked tutorials |
 | **[API Reference](api.md)** | Exact signatures, parameter tables, return attributes, and exceptions for every public class and function |

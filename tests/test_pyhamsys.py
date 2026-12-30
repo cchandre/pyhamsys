@@ -1048,7 +1048,7 @@ class TestImplicitCustomCorrectorAndDiagnostics(unittest.TestCase):
         sol = hs.integrate(
             np.array([1.0 + 0.0j]),
             np.linspace(0.0, 2.0, 21),
-            Parameters(step=0.05, solver='GL4', check_energy=True, display=False),
+            Parameters(step=0.05, solver='GL4', tol=1e-13, check_energy=True, display=False),
         )
         np.testing.assert_allclose(sol.y[0, -1], np.exp(-1j * 3.0), atol=1e-6)
         self.assertLess(sol.err, 1e-12)

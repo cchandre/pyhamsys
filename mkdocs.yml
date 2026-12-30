@@ -5,14 +5,14 @@ repo_url: https://github.com/cchandre/pyhamsys
 theme:
   name: material
 
-plugins:
-  - search
-  - mkdocstrings:
-      handlers:
-        python:
-          paths: [src]
+markdown_extensions:
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.superfences
+  - tables
 
 nav:
-  - Home: index.md
+  - Overview: index.md
+  - Symplectic Integrators: integrators.md
   - User Guide & Tutorials: guide.md
   - API Reference: api.md

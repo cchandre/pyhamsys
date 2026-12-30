@@ -126,7 +126,7 @@ Run `python3 benchmarks/benchmark_integrators.py` to reproduce on your machine.
   - `plot_phase_space`, `plot_energy_error`, `plot_invariants`, `plot_wavefunction`, and compact `sol.summary()` / `print(sol)`.
   - `Parameters(..., progress=True)` enables an inline progress bar (using `tqdm` when installed).
 
-See [Examples](./Examples), [benchmarks/benchmark_integrators.py](./benchmarks/benchmark_integrators.py), and [docs/guide.md](./docs/guide.md) for complete examples and tutorials.
+See the full documentation in [docs/index.md](./docs/index.md) ([Symplectic Integrators](./docs/integrators.md), [User Guide & Tutorials](./docs/guide.md), [API Reference](./docs/api.md)), [Examples](./Examples), and [benchmarks/benchmark_integrators.py](./benchmarks/benchmark_integrators.py).
 
 ---
 

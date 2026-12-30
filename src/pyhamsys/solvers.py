@@ -1,0 +1,1029 @@
+#
+# BSD 2-Clause License
+#
+# Copyright (c) 2023, Cristel Chandre
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# 1. Redistributions of source code must retain the above copyright notice, this
+#   list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#   this list of conditions and the following disclaimer in the documentation
+#   and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+from dataclasses import dataclass
+from functools import partial
+import inspect
+import logging
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+from scipy.integrate import solve_ivp
+from scipy.optimize import OptimizeResult, brentq, root
+
+from .backend import get_array_module, is_immutable_array, to_numpy
+from .integrators import ImplicitSymplecticIntegrator, SymplecticIntegrator
+
+_PACKAGE_LOGGER = logging.getLogger("pyhamsys")
+_PACKAGE_LOGGER.addHandler(logging.NullHandler())
+
+
+class CustomFormatter(logging.Formatter):
+    GRAY = "\033[90m"
+    RED = "\033[91m"
+    RESET = "\033[0m"
+    FORMAT = "        %(message)s"
+
+    def format(self, record):
+        color = self.RED if record.levelno >= logging.ERROR else self.GRAY
+        log_fmt = f"{color}{self.FORMAT}{self.RESET}"
+        formatter = logging.Formatter(log_fmt)
+        return formatter.format(record)
+
+
+def _ensure_default_handler() -> None:
+    has_real_handler = any(not isinstance(h, logging.NullHandler) for h in _PACKAGE_LOGGER.handlers)
+    if not has_real_handler and not logging.getLogger().hasHandlers():
+        handler = logging.StreamHandler()
+        handler.setFormatter(CustomFormatter())
+        _PACKAGE_LOGGER.addHandler(handler)
+        _PACKAGE_LOGGER.setLevel(logging.INFO)
+
+
+class _DisplayLogger:
+    """Lightweight per-Parameters wrapper around the standard `pyhamsys` package logger."""
+
+    def __init__(self, display: bool) -> None:
+        self._display = bool(display)
+
+    @property
+    def level(self) -> int:
+        return logging.INFO if self._display else logging.WARNING
+
+    def info(self, msg: str, *args, **kwargs) -> None:
+        if self._display:
+            _ensure_default_handler()
+            _PACKAGE_LOGGER.info(msg, *args, **kwargs)
+
+    def warning(self, msg: str, *args, **kwargs) -> None:
+        _ensure_default_handler()
+        _PACKAGE_LOGGER.warning(msg, *args, **kwargs)
+
+    def error(self, msg: str, *args, **kwargs) -> None:
+        _ensure_default_handler()
+        _PACKAGE_LOGGER.error(msg, *args, **kwargs)
+
+    def debug(self, msg: str, *args, **kwargs) -> None:
+        if self._display:
+            _ensure_default_handler()
+            _PACKAGE_LOGGER.debug(msg, *args, **kwargs)
+
+
+def clean_keywords(kwargs: dict) -> dict:
+    remove_params = ["fun", "t_span", "y0", "t_eval", "atol", "rtol", "max_step", "method"]
+    valid_params = inspect.signature(solve_ivp).parameters.keys()
+    common_keys = kwargs.keys() & valid_params
+    filtered_kwargs = {k: kwargs[k] for k in common_keys}
+    for param in remove_params:
+        filtered_kwargs.pop(param, None)
+    return filtered_kwargs
+
+
+def _match_eval_indices(times: NDArray[np.float64], t_eval: NDArray[np.float64]) -> NDArray[np.intp]:
+    if times[-1] >= times[0]:
+        idx = np.searchsorted(times, t_eval)
+    else:
+        idx = np.searchsorted(-times, -t_eval)
+    idx = np.clip(idx, 1, len(times) - 1)
+    left = idx - 1
+    right = idx
+    return np.where(np.abs(t_eval - times[left]) <= np.abs(t_eval - times[right]), left, right)
+
+
+def _build_explicit_integrator(
+    solver: Union[str, SymplecticIntegrator], step: float
+) -> SymplecticIntegrator:
+    if isinstance(solver, SymplecticIntegrator):
+        return solver.with_step(step)
+    return SymplecticIntegrator(solver, step)
+
+
+def _build_implicit_integrator(
+    solver: Union[str, ImplicitSymplecticIntegrator],
+    step: float,
+    tol: float,
+    max_iter: int,
+) -> ImplicitSymplecticIntegrator:
+    if isinstance(solver, ImplicitSymplecticIntegrator):
+        return solver.with_step(step)
+    return ImplicitSymplecticIntegrator(solver, step, tol=tol, max_iter=max_iter)
+
+
+def _normalize_events(events: Optional[Union[Callable, Sequence[Callable]]]) -> Optional[List[Callable]]:
+    if events is None:
+        return None
+    if callable(events):
+        return [events]
+    return list(events)
+
+
+def _event_crossed(g_prev: float, g_curr: float, direction: float) -> bool:
+    if g_prev == 0.0:
+        return False
+    if g_curr == 0.0:
+        if direction > 0:
+            return g_prev < 0.0
+        if direction < 0:
+            return g_prev > 0.0
+        return True
+    if g_prev * g_curr < 0.0:
+        if direction > 0:
+            return g_prev < 0.0 < g_curr
+        if direction < 0:
+            return g_prev > 0.0 > g_curr
+        return True
+    return False
+
+
+class _EventTracker:
+    """
+    Tracks scalar and vectorized (1-D) events with Brent root refinement and
+    strict chronological ordering when multiple terminal events fire in one step.
+    """
+
+    def __init__(self, event_list: List[Callable], t0: float, y0_phys: NDArray, state_shape: Tuple[int, ...], dtype) -> None:
+        self.event_list = event_list
+        self.state_shape = state_shape
+        self.dtype = dtype
+        self.is_vector: List[bool] = []
+        self.vec_len: List[int] = []
+        self.t_events: List[Any] = []
+        self.y_events: List[Any] = []
+        self.terminal_counts: List[Optional[int]] = []
+        self.g_prev: List[NDArray[np.float64]] = []
+
+        y0_host = to_numpy(y0_phys)
+        for ev in event_list:
+            val0 = np.asarray(ev(t0, y0_host), dtype=np.float64)
+            if val0.ndim == 0:
+                self.is_vector.append(False)
+                self.vec_len.append(1)
+                self.t_events.append([])
+                self.y_events.append([])
+                self.g_prev.append(val0.reshape(1))
+            elif val0.ndim == 1:
+                k_len = int(val0.shape[0])
+                self.is_vector.append(True)
+                self.vec_len.append(k_len)
+                self.t_events.append([[] for _ in range(k_len)])
+                self.y_events.append([[] for _ in range(k_len)])
+                self.g_prev.append(val0.copy())
+            else:
+                raise ValueError("Event function must return a scalar or 1-D array.")
+
+            term = getattr(ev, 'terminal', False)
+            if isinstance(term, bool):
+                self.terminal_counts.append(1 if term else None)
+            elif term:
+                self.terminal_counts.append(int(term))
+            else:
+                self.terminal_counts.append(None)
+
+    def check_step(
+        self,
+        t_prev: float,
+        t_next: float,
+        step_: float,
+        y_prev_full: Any,
+        y_next_phys: Any,
+        substep_fn: Callable[[float, float, Any], Any],
+        extract_phys: Callable[[Any], Any],
+    ) -> bool:
+        y_next_host = to_numpy(y_next_phys)
+        g_curr: List[NDArray[np.float64]] = []
+        for idx, ev in enumerate(self.event_list):
+            val = np.asarray(ev(t_next, y_next_host), dtype=np.float64)
+            g_curr.append(val.reshape(1) if not self.is_vector[idx] else val)
+
+        # Collect all candidate crossings across all events and components
+        candidates: List[Tuple[float, int, int, float, NDArray]] = []
+        for idx, ev in enumerate(self.event_list):
+            direction = getattr(ev, 'direction', 0)
+            gp_arr = self.g_prev[idx]
+            gc_arr = g_curr[idx]
+            for comp in range(self.vec_len[idx]):
+                gp = float(gp_arr[comp])
+                gc = float(gc_arr[comp])
+                if not _event_crossed(gp, gc, direction):
+                    continue
+                if gc == 0.0:
+                    s_root = 1.0
+                else:
+                    is_vec = self.is_vector[idx]
+
+                    def _obj(s: float, _ev=ev, _comp=comp, _is_vec=is_vec) -> float:
+                        y_s = substep_fn(s * step_, t_prev, y_prev_full)
+                        y_phys_s = to_numpy(extract_phys(y_s))
+                        res = _ev(t_prev + s * step_, y_phys_s)
+                        return float(np.asarray(res)[_comp]) if _is_vec else float(res)
+
+                    try:
+                        s_root = float(brentq(_obj, 0.0, 1.0, xtol=1e-12, rtol=1e-12))
+                    except ValueError:
+                        denom = gc - gp
+                        s_root = -gp / denom if denom != 0.0 else 0.5
+                t_ev = t_prev + s_root * step_
+                y_ev = to_numpy(extract_phys(substep_fn(s_root * step_, t_prev, y_prev_full))).copy()
+                candidates.append((s_root, idx, comp, t_ev, y_ev))
+
+        # Process crossings in strict chronological order so the earliest terminal event wins
+        candidates.sort(key=lambda item: item[0])
+        triggered_terminal = False
+        terminal_s: Optional[float] = None
+        for s_root, idx, comp, t_ev, y_ev in candidates:
+            if terminal_s is not None and s_root > terminal_s + 1e-13:
+                break
+            if self.is_vector[idx]:
+                self.t_events[idx][comp].append(t_ev)
+                self.y_events[idx][comp].append(y_ev)
+            else:
+                self.t_events[idx].append(t_ev)
+                self.y_events[idx].append(y_ev)
+            if self.terminal_counts[idx] is not None:
+                self.terminal_counts[idx] -= 1
+                if self.terminal_counts[idx] <= 0:
+                    triggered_terminal = True
+                    if terminal_s is None:
+                        terminal_s = s_root
+
+        self.g_prev = g_curr
+        return triggered_terminal
+
+    def finalize(self) -> Tuple[List[Any], List[Any]]:
+        t_out: List[Any] = []
+        y_out: List[Any] = []
+        empty_y = np.empty((0,) + self.state_shape, dtype=self.dtype)
+        for idx in range(len(self.event_list)):
+            if self.is_vector[idx]:
+                t_out.append([np.asarray(te, dtype=np.float64) for te in self.t_events[idx]])
+                y_out.append([np.asarray(ye) if ye else empty_y.copy() for ye in self.y_events[idx]])
+            else:
+                t_out.append(np.asarray(self.t_events[idx], dtype=np.float64))
+                y_out.append(np.asarray(self.y_events[idx]) if self.y_events[idx] else empty_y.copy())
+        return t_out, y_out
+
+
+class OdeSolution(OptimizeResult):
+    pass
+
+
+@dataclass
+class Parameters:
+    """
+    Parameters for the integration of Hamiltonian systems.
+
+    Args:
+        step : float
+            Integration step magnitude (positive). Default is infinity
+            (automatic step selection for IVP solvers).
+        solver : str or SymplecticIntegrator or ImplicitSymplecticIntegrator, optional
+            Solver method. Must be in METHODS, IMPLICIT_METHODS, IVP_METHODS,
+            Yo# (# a positive even integer), or a custom integrator instance.
+            Default is 'BM4'.
+        extension : bool, optional
+            Whether to use the extended symplectic extension. Default is False.
+        tol : float, optional
+            For IVP solvers: absolute and relative tolerance.
+            For symplectic solvers: tolerance for implicit projection or implicit
+            Gauss-Legendre stage iteration. Default is 1e-8.
+        display : bool, optional
+            Whether to display runtime information. Default is True.
+        check_energy : bool, optional
+            If True, tracks energy conservation (adding an auxiliary variable k for
+            time-dependent systems). Default is False.
+        projection : str, optional
+            Relevant when extension=True: `'midpoint'`, `'symmetric'`, or `None`.
+            If both `projection` and `omega` are None, defaults to `'midpoint'`.
+        max_iter : int, optional
+            Maximum iterations for implicit symmetric projection or implicit RK stages.
+            Default is 100.
+        omega : float, optional
+            Restraint parameter for extended phase space symplectic solvers. Default is None.
+        diss : float, optional
+            Dissipation parameter for extended phase space symplectic solvers. Default is None.
+    """
+    step: float = np.inf
+    solver: Union[str, SymplecticIntegrator, ImplicitSymplecticIntegrator] = 'BM4'
+    extension: bool = False
+    tol: float = 1e-8
+    display: bool = True
+    check_energy: bool = False
+    max_iter: int = 100
+    projection: Optional[str] = None
+    omega: Optional[float] = None
+    diss: Optional[float] = None
+
+    def __post_init__(self):
+        self.logger = _DisplayLogger(self.display)
+
+
+def adjust_step(t_span: tuple, step: float, t_eval: Optional[ArrayLike] = None) -> Tuple[int, float]:
+    """
+    Adjust the step size so that `tf - t0` is an exact integer multiple of `step_`.
+
+    Supports both forward (`t0 < tf`, returning `step_ > 0`) and backward
+    (`t0 > tf`, returning `step_ < 0`) integration.
+    """
+    if not (np.isfinite(step) and step > 0):
+        raise ValueError("Step must be a finite, positive number.")
+    t0, tf = map(float, t_span)
+    if t0 == tf:
+        raise ValueError("t_span must have distinct start and end times (t0 != tf).")
+    duration = abs(tf - t0)
+    min_steps = max(1, int(np.ceil(duration / step - 1e-12)))
+    if t_eval is not None:
+        t_eval_arr = np.asarray(t_eval, dtype=np.float64)
+        if t_eval_arr.ndim != 1 or len(t_eval_arr) < 2:
+            raise ValueError("`t_eval` must be 1-dimensional with at least two points.")
+        t_min, t_max = (t0, tf) if tf > t0 else (tf, t0)
+        if np.any(t_eval_arr < t_min) or np.any(t_eval_arr > t_max):
+            raise ValueError("`t_eval` values must be within `t_span`.")
+        diffs = np.diff(t_eval_arr)
+        if tf > t0 and np.any(diffs <= 0):
+            raise ValueError("`t_eval` values must be strictly increasing for forward integration.")
+        if tf < t0 and np.any(diffs >= 0):
+            raise ValueError("`t_eval` values must be strictly decreasing for backward integration.")
+        n_eval = len(t_eval_arr) - 1
+    else:
+        n_eval = min_steps
+    nstep = ((min_steps + n_eval - 1) // n_eval) * n_eval
+    return nstep, (tf - t0) / nstep
+
+
+def solve_ivp_symp(
+    chi: Callable,
+    chi_star: Callable,
+    t_span: tuple,
+    y0: ArrayLike,
+    t_eval: Optional[ArrayLike] = None,
+    params: Optional[Parameters] = None,
+    command: Optional[Callable] = None,
+    events: Optional[Union[Callable, Sequence[Callable]]] = None,
+    exact_t_eval: bool = False,
+    store_trajectory: bool = True,
+    _step_observer: Optional[Callable[[float, Any], None]] = None,
+) -> OdeSolution:
+    """
+    Solve an initial value problem for a Hamiltonian system using an explicit
+    symplectic splitting scheme.
+
+    Supports forward (`t0 < tf`) and backward (`t0 > tf`) integration, custom
+    `SymplecticIntegrator` instances (including processed/corrector kernels),
+    scalar and vectorized `events`, `exact_t_eval=True`, `store_trajectory=False`
+    streaming mode, and Array API backends (NumPy, CuPy, JAX).
+    """
+    t0, tf = map(float, t_span)
+    t_eval_arr = np.asarray(t_eval, dtype=np.float64) if t_eval is not None else None
+
+    if params is None or params.step == np.inf:
+        raise ValueError("Integration parameters (step) must be provided in 'params' argument.")
+
+    nstep, step_ = adjust_step(t_span, params.step, t_eval_arr)
+    integrator = _build_explicit_integrator(params.solver, step_)
+
+    xp = get_array_module(y0)
+    y0_arr = xp.asarray(y0)
+    dtype = xp.result_type(y0_arr, xp.float64)
+    y_ = y0_arr.astype(dtype)
+    if not is_immutable_array(y_):
+        y_ = y_.copy()
+
+    has_proc = integrator.processor is not None
+    if has_proc:
+        y_kernel = integrator.processor(step_, t0, y_)
+    else:
+        y_kernel = y_
+
+    def _to_physical(t_val: float, y_k):
+        return integrator.processor_inv(step_, t_val, y_k) if has_proc else y_k
+
+    times = np.linspace(t0, tf, nstep + 1)
+    if t_eval_arr is None:
+        t_eval_arr = times.copy()
+
+    if store_trajectory:
+        t_out = np.empty(t_eval_arr.shape, dtype=np.float64)
+        y_out = np.empty(y_.shape + t_out.shape, dtype=to_numpy(y_).dtype)
+        y_out[:] = np.nan
+        eval_indices = _match_eval_indices(times, t_eval_arr)
+        n_eval_pts = len(t_eval_arr)
+    else:
+        t_out = np.array([t0, t0], dtype=np.float64)
+        y0_host = to_numpy(y_).copy()
+        y_last_host = y0_host.copy()
+        eval_indices = None
+        n_eval_pts = 0
+
+    event_list = _normalize_events(events)
+    tracker: Optional[_EventTracker] = None
+    if event_list is not None:
+        y0_phys = to_numpy(y_)
+        tracker = _EventTracker(event_list, t0, y0_phys, y_.shape, y0_phys.dtype)
+
+        def _substep_symp(dt_sub: float, t_start: float, y_k_start):
+            y_copy = y_k_start if is_immutable_array(y_k_start) else y_k_start.copy()
+            if has_proc:
+                y_phys_start = integrator.processor_inv(step_, t_start, y_copy)
+                sub_integ = integrator.with_step(dt_sub)
+                return sub_integ._integrate_onestep(t_start, y_phys_start, chi, chi_star)[1]
+            sub_integ = integrator.with_step(dt_sub)
+            return sub_integ._integrate_onestep(t_start, y_copy, chi, chi_star)[1]
+
+    count = 0
+    terminated = False
+    t_final = t0
+    for step_idx, t in enumerate(times):
+        t_val = float(t)
+        t_final = t_val
+        y_phys = _to_physical(t_val, y_kernel) if (
+            command is not None or _step_observer is not None or not store_trajectory
+            or (store_trajectory and count < n_eval_pts and eval_indices[count] == step_idx)
+        ) else None
+
+        if store_trajectory:
+            while count < n_eval_pts and eval_indices[count] == step_idx:
+                t_target = float(t_eval_arr[count])
+                dt_delta = t_target - t_val
+                if exact_t_eval and abs(dt_delta) > 1e-14:
+                    y_exact = integrator.with_step(dt_delta)._integrate_onestep(
+                        t_val, y_phys if is_immutable_array(y_phys) else y_phys.copy(), chi, chi_star
+                    )[1]
+                    t_out[count] = t_target
+                    y_out[..., count] = to_numpy(y_exact)
+                else:
+                    t_out[count] = t_val
+                    y_out[..., count] = to_numpy(y_phys)
+                count += 1
+        else:
+            y_last_host = to_numpy(y_phys).copy()
+
+        if _step_observer is not None:
+            _step_observer(t_val, y_phys)
+        if command is not None:
+            command(t_val, y_phys)
+
+        if step_idx < nstep:
+            y_k_prev = y_kernel if (tracker is None or is_immutable_array(y_kernel)) else y_kernel.copy()
+            y_kernel = integrator._integrate_onestep(t_val, y_kernel, chi, chi_star)[1]
+            if tracker is not None:
+                t_next = float(times[step_idx + 1])
+                y_next_phys = _to_physical(t_next, y_kernel)
+                if tracker.check_step(
+                    t_val, t_next, step_, y_k_prev, y_next_phys,
+                    _substep_symp, lambda arr: arr,
+                ):
+                    terminated = True
+                    t_final = t_next
+                    if not store_trajectory:
+                        y_last_host = to_numpy(y_next_phys).copy()
+                    break
+
+    if store_trajectory:
+        if terminated:
+            t_out = t_out[:count]
+            y_out = y_out[..., :count]
+    else:
+        t_out = np.array([t0, t_final], dtype=np.float64)
+        y_out = np.stack((y0_host, y_last_host), axis=-1)
+
+    sol = OdeSolution(t=t_out, y=y_out, step=step_)
+    if tracker is not None:
+        sol.t_events, sol.y_events = tracker.finalize()
+    return sol
+
+
+def solve_ivp_sympext(
+    hs,
+    t_span: tuple,
+    y0: ArrayLike,
+    params: Parameters,
+    t_eval: Optional[ArrayLike] = None,
+    command: Optional[Callable] = None,
+    events: Optional[Union[Callable, Sequence[Callable]]] = None,
+    exact_t_eval: bool = False,
+    store_trajectory: bool = True,
+    _step_observer: Optional[Callable[[float, Any, Optional[float]], None]] = None,
+) -> OdeSolution:
+    """
+    Solve an initial value problem for a Hamiltonian system using an explicit
+    symplectic approximation obtained by an extension in phase space.
+
+    Supports forward/backward integration, precomputed stage coupling/dissipation
+    factors, custom `SymplecticIntegrator` instances, scalar/vectorized `events`,
+    `exact_t_eval=True`, `store_trajectory=False` streaming mode, and Array API backends.
+    """
+    if params is None or params.step == np.inf:
+        raise ValueError("Integration parameters (step) must be provided in 'params' argument.")
+    if params.projection not in (None, 'midpoint', 'symmetric'):
+        raise ValueError(
+            f"Projection '{params.projection}' not recognized. "
+            f"Valid options are None, 'midpoint', or 'symmetric'."
+        )
+
+    check_energy_ = bool(params.check_energy and hs._time_dependent)
+    end_idx = -1 if check_energy_ else None
+    projection = params.projection if params.projection is not None else (None if params.omega is not None else 'midpoint')
+    omega, diss = params.omega, params.diss
+
+    if not hasattr(hs, 'y_dot'):
+        raise ValueError("The attribute 'y_dot' must be provided.")
+    if check_energy_ and not hasattr(hs, 'k_dot'):
+        raise ValueError("In order to check energy for a time-dependent system, the attribute 'k_dot' must be provided.")
+    if params.check_energy and not hasattr(hs, 'hamiltonian'):
+        raise ValueError("In order to check energy, the attribute 'hamiltonian' must be provided.")
+
+    xp = get_array_module(y0)
+    immutable = is_immutable_array(y0)
+    y0_arr = xp.asarray(y0)
+    m = int(y0_arr.size)
+    half_m = m // 2
+    two_m = 2 * m
+    dtype = xp.complex128 if hs._complex else xp.float64
+    y_ = xp.tile(y0_arr.ravel(), 2).astype(dtype)
+    if check_energy_:
+        y_ = xp.concatenate((y_, xp.zeros((1,), dtype=dtype)))
+
+    t0, tf = map(float, t_span)
+    t_eval_arr = np.asarray(t_eval, dtype=np.float64) if t_eval is not None else None
+
+    nstep, step_ = adjust_step(t_span, params.step, t_eval_arr)
+    integrator = _build_explicit_integrator(params.solver, step_)
+
+    custom_coupling = hasattr(hs, 'coupling') and callable(hs.coupling)
+
+    # Precompute coupling and dissipation coefficients once per unique stage step h
+    stage_cache = {}
+
+    def _get_stage_factors(h: float):
+        factors = stage_cache.get(h)
+        if factors is None:
+            if omega is not None and not custom_coupling:
+                if hs.btype == 'pq':
+                    ang = 2.0 * omega * h
+                    c_val, s_val, e_val = float(np.cos(ang)), float(np.sin(ang)), 1.0 + 0.0j
+                elif hs.btype == 'psi':
+                    c_val, s_val, e_val = 1.0, 0.0, complex(np.exp(2j * omega * h))
+                else:
+                    c_val, s_val, e_val = 1.0, 0.0, 1.0 + 0.0j
+            else:
+                c_val, s_val, e_val = 1.0, 0.0, 1.0 + 0.0j
+            if diss is not None:
+                u = float(np.exp(-h * diss))
+                up, um = 0.5 * (1.0 + u), 0.5 * (1.0 - u)
+            else:
+                up, um = 1.0, 0.0
+            factors = (c_val, s_val, e_val, up, um)
+            stage_cache[h] = factors
+        return factors
+
+    for h_stage, _ in integrator._sequence:
+        _get_stage_factors(h_stage)
+
+    def _apply_coupling(h: float, buf):
+        if omega is None:
+            return buf
+        if custom_coupling:
+            coupled = hs.coupling(h, buf[:two_m], omega).ravel()
+            if immutable:
+                return xp.concatenate((coupled, buf[two_m:])) if buf.size > two_m else coupled
+            buf[:two_m] = coupled
+            return buf
+        c_val, s_val, e_val, _, _ = _get_stage_factors(h)
+        if hs.btype == 'pq':
+            q1 = buf[:half_m]
+            p1 = buf[half_m:m]
+            q2 = buf[m:m + half_m]
+            p2 = buf[m + half_m:two_m]
+            sq = 0.5 * (q1 + q2)
+            sp = 0.5 * (p1 + p2)
+            dq = 0.5 * (q1 - q2)
+            dp = 0.5 * (p1 - p2)
+            dq_new = c_val * dq - s_val * dp
+            dp_new = s_val * dq + c_val * dp
+            if immutable:
+                parts = (sq + dq_new, sp + dp_new, sq - dq_new, sp - dp_new)
+                if buf.size > two_m:
+                    parts = parts + (buf[two_m:],)
+                return xp.concatenate(parts)
+            buf[:half_m] = sq + dq_new
+            buf[half_m:m] = sp + dp_new
+            buf[m:m + half_m] = sq - dq_new
+            buf[m + half_m:two_m] = sp - dp_new
+            return buf
+        if hs.btype == 'psi':
+            z1 = buf[:m]
+            z2 = buf[m:two_m]
+            sz = 0.5 * (z1 + z2)
+            dz = e_val * (0.5 * (z1 - z2))
+            if immutable:
+                parts = (sz + dz, sz - dz)
+                if buf.size > two_m:
+                    parts = parts + (buf[two_m:],)
+                return xp.concatenate(parts)
+            buf[:m] = sz + dz
+            buf[m:two_m] = sz - dz
+            return buf
+        return buf
+
+    def _apply_dissipate(h: float, buf):
+        if diss is None:
+            return buf
+        _, _, _, up, um = _get_stage_factors(h)
+        z1 = buf[:m]
+        z2 = buf[m:two_m]
+        if immutable:
+            parts = (up * z1 + um * z2, um * z1 + up * z2)
+            if buf.size > two_m:
+                parts = parts + (buf[two_m:],)
+            return xp.concatenate(parts)
+        z1_copy = z1.copy()
+        buf[:m] = up * z1_copy + um * z2
+        buf[m:two_m] = um * z1_copy + up * z2
+        return buf
+
+    def _midpoint(y):
+        y1 = y[:m]
+        y2 = y[m:two_m]
+        dist = float(to_numpy(xp.linalg.norm(y1 - y2)))
+        avg = 0.5 * (y1 + y2)
+        if immutable:
+            parts = (avg, avg)
+            if y.size > two_m:
+                parts = parts + (y[two_m:],)
+            return xp.concatenate(parts), dist
+        out = y.copy()
+        out[:m] = avg
+        out[m:two_m] = avg
+        return out, dist
+
+    def _distance(y) -> float:
+        return float(to_numpy(xp.linalg.norm(y[:m] - y[m:two_m])))
+
+    def _chi_ext(h: float, t: float, y, check: bool = False):
+        if immutable:
+            y1 = y[:m]
+            y2 = y[m:two_m] + h * xp.asarray(hs.y_dot(t, y1))
+            k_part = y[two_m:] + h * xp.reshape(xp.asarray(hs.k_dot(t, y1)), (1,)) if check else None
+            y1 = y1 + h * xp.asarray(hs.y_dot(t, y2))
+            if check:
+                k_part = k_part + h * xp.reshape(xp.asarray(hs.k_dot(t, y2)), (1,))
+                out = xp.concatenate((y1, y2, k_part))
+            else:
+                out = xp.concatenate((y1, y2))
+            out = _apply_coupling(h, out)
+            return _apply_dissipate(h, out)
+
+        out = y.copy()
+        out[m:two_m] += h * xp.asarray(hs.y_dot(t, out[:m]))
+        if check:
+            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[:m])), ())
+        out[:m] += h * xp.asarray(hs.y_dot(t, out[m:two_m]))
+        if check:
+            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[m:two_m])), ())
+        out = _apply_coupling(h, out)
+        return _apply_dissipate(h, out)
+
+    def _chi_ext_star(h: float, t: float, y, check: bool = False):
+        if immutable:
+            out = _apply_dissipate(h, y)
+            out = _apply_coupling(h, out)
+            y1 = out[:m]
+            y2 = out[m:two_m]
+            y1 = y1 + h * xp.asarray(hs.y_dot(t, y2))
+            k_part = out[two_m:] + h * xp.reshape(xp.asarray(hs.k_dot(t, y2)), (1,)) if check else None
+            y2 = y2 + h * xp.asarray(hs.y_dot(t, y1))
+            if check:
+                k_part = k_part + h * xp.reshape(xp.asarray(hs.k_dot(t, y1)), (1,))
+                return xp.concatenate((y1, y2, k_part))
+            return xp.concatenate((y1, y2))
+
+        out = y.copy()
+        out = _apply_dissipate(h, out)
+        out = _apply_coupling(h, out)
+        out[:m] += h * xp.asarray(hs.y_dot(t, out[m:two_m]))
+        if check:
+            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[m:two_m])), ())
+        out[m:two_m] += h * xp.asarray(hs.y_dot(t, out[:m]))
+        if check:
+            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[:m])), ())
+        return out
+
+    def _residual(mu, t: float, y):
+        if immutable:
+            y_pert = xp.concatenate((y[:m] + mu, y[m:two_m] - mu))
+        else:
+            y_pert = y.copy()
+            y_pert[:m] += mu
+            y_pert[m:two_m] -= mu
+        y_next = integrator._integrate_onestep(t, y_pert, _chi_ext, _chi_ext_star)[1]
+        return y_next[:m] - y_next[m:two_m] + 2.0 * mu
+
+    def _fast_mu(func: Callable, tol: float, alpha: float):
+        _mu = xp.zeros(m, dtype=dtype)
+        for _ in range(params.max_iter):
+            res_val = func(_mu)
+            if float(to_numpy(xp.linalg.norm(res_val))) < tol:
+                return _mu, True
+            diff = alpha * res_val
+            _mu = _mu + diff
+            if float(to_numpy(xp.linalg.norm(diff))) < tol:
+                if float(to_numpy(xp.linalg.norm(func(_mu)))) < tol:
+                    return _mu, True
+        return _mu, False
+
+    def _refine_mu(t: float, y):
+        objective = partial(_residual, t=t, y=y)
+        alpha = -0.25
+        mu, converged = _fast_mu(objective, params.tol, alpha)
+        if converged:
+            return mu, True
+        mu_host = to_numpy(mu)
+        if hs._complex:
+            def real_objective(mu_r: NDArray[np.float64]) -> NDArray[np.float64]:
+                mu_c = xp.asarray(np.ascontiguousarray(mu_r, dtype=np.float64).view(np.complex128))
+                out_c = to_numpy(objective(mu_c))
+                return np.ascontiguousarray(out_c, dtype=np.complex128).view(np.float64)
+
+            res = root(
+                real_objective,
+                np.ascontiguousarray(mu_host, dtype=np.complex128).view(np.float64),
+                method='broyden1',
+                options={'fatol': params.tol, 'xatol': params.tol, 'maxiter': params.max_iter, 'jac_options': {'alpha': alpha}},
+            )
+            if res.success:
+                return xp.asarray(np.ascontiguousarray(res.x, dtype=np.float64).view(np.complex128)), True
+            return xp.zeros(m, dtype=dtype), False
+
+        def host_objective(mu_h: NDArray[np.float64]) -> NDArray[np.float64]:
+            return to_numpy(objective(xp.asarray(mu_h)))
+
+        res = root(
+            host_objective,
+            mu_host,
+            method='broyden1',
+            options={'fatol': params.tol, 'xatol': params.tol, 'maxiter': params.max_iter, 'jac_options': {'alpha': alpha}},
+        )
+        if res.success:
+            return xp.asarray(res.x), True
+        return xp.zeros(m, dtype=dtype), False
+
+    times = np.linspace(t0, tf, nstep + 1)
+    if t_eval_arr is None:
+        t_eval_arr = times.copy()
+
+    host_dtype = np.complex128 if hs._complex else np.float64
+    if store_trajectory:
+        t_out = np.empty(t_eval_arr.shape, dtype=np.float64)
+        y_out = np.empty((y_.size,) + t_out.shape, dtype=host_dtype)
+        y_out[:] = np.nan
+        eval_indices = _match_eval_indices(times, t_eval_arr)
+        n_eval_pts = len(t_eval_arr)
+    else:
+        y0_ext_host = to_numpy(y_).copy()
+        y_last_ext_host = y0_ext_host.copy()
+        eval_indices = None
+        n_eval_pts = 0
+
+    _chi_ext_ = partial(_chi_ext, check=check_energy_)
+    _chi_ext_star_ = partial(_chi_ext_star, check=check_energy_)
+
+    def _extract_phys(y_ext):
+        return 0.5 * (y_ext[:m] + y_ext[m:two_m])
+
+    event_list = _normalize_events(events)
+    tracker: Optional[_EventTracker] = None
+    if event_list is not None:
+        tracker = _EventTracker(event_list, t0, to_numpy(_extract_phys(y_)), (m,), host_dtype)
+
+        def _substep_ext(dt_sub: float, t_start: float, y_start):
+            sub_integ = integrator.with_step(dt_sub)
+            y_copy = y_start if is_immutable_array(y_start) else y_start.copy()
+            return sub_integ._integrate_onestep(t_start, y_copy, _chi_ext_, _chi_ext_star_)[1]
+
+    _projection = 'none' if projection is None else projection
+    proj_dist, count = 0.0, 0
+    terminated = False
+    t_final = t0
+    for step_idx, t in enumerate(times):
+        t_val = float(t)
+        t_final = t_val
+        if store_trajectory:
+            while count < n_eval_pts and eval_indices[count] == step_idx:
+                t_target = float(t_eval_arr[count])
+                dt_delta = t_target - t_val
+                if exact_t_eval and abs(dt_delta) > 1e-14:
+                    y_exact = integrator.with_step(dt_delta)._integrate_onestep(
+                        t_val, y_ if immutable else y_.copy(), _chi_ext_, _chi_ext_star_
+                    )[1]
+                    t_out[count] = t_target
+                    y_out[..., count] = to_numpy(y_exact)
+                else:
+                    t_out[count] = t_val
+                    y_out[..., count] = to_numpy(y_)
+                count += 1
+        else:
+            y_last_ext_host = to_numpy(y_).copy()
+
+        if _step_observer is not None:
+            k_obs = float(to_numpy(y_[-1])) / 2.0 if check_energy_ else None
+            _step_observer(t_val, _extract_phys(y_), k_obs)
+        if command is not None:
+            command(t_val, y_[:m])
+
+        if step_idx < nstep:
+            y_prev = y_ if (tracker is None or immutable) else y_.copy()
+            if _projection == 'symmetric':
+                mu_, _success = _refine_mu(t_val, y_[:end_idx])
+                if _success:
+                    if immutable:
+                        parts = (y_[:m] + mu_, y_[m:two_m] - mu_)
+                        if check_energy_:
+                            parts = parts + (y_[two_m:],)
+                        y_ = xp.concatenate(parts)
+                    else:
+                        y_[:m] += mu_
+                        y_[m:two_m] -= mu_
+                else:
+                    _projection = 'midpoint'
+            y_ = integrator._integrate_onestep(t_val, y_, _chi_ext_, _chi_ext_star_)[1]
+            if _projection == 'midpoint':
+                y_, _dist = _midpoint(y_)
+            elif _projection == 'symmetric':
+                if immutable:
+                    parts = (y_[:m] + mu_, y_[m:two_m] - mu_)
+                    if check_energy_:
+                        parts = parts + (y_[two_m:],)
+                    y_ = xp.concatenate(parts)
+                else:
+                    y_[:m] += mu_
+                    y_[m:two_m] -= mu_
+                _dist = float(to_numpy(xp.linalg.norm(mu_)))
+            else:
+                _dist = _distance(y_)
+            if _dist > proj_dist:
+                proj_dist = _dist
+            if tracker is not None:
+                t_next = float(times[step_idx + 1])
+                if tracker.check_step(
+                    t_val, t_next, step_, y_prev, _extract_phys(y_),
+                    _substep_ext, _extract_phys,
+                ):
+                    terminated = True
+                    t_final = t_next
+                    if not store_trajectory:
+                        y_last_ext_host = to_numpy(y_).copy()
+                    break
+
+    if store_trajectory:
+        if terminated:
+            t_out = t_out[:count]
+            y_out = y_out[..., :count]
+    else:
+        t_out = np.array([t0, t_final], dtype=np.float64)
+        y_out = np.stack((y0_ext_host, y_last_ext_host), axis=-1)
+
+    y_phys = 0.5 * (y_out[:m, :] + y_out[m:two_m, :])
+    sol = OdeSolution(t=t_out, y=y_phys, step=step_, projection=_projection, proj_dist=proj_dist)
+    if check_energy_:
+        sol.k = y_out[-1, :] / 2.0
+    if params.check_energy and store_trajectory:
+        sol.err = hs._compute_energy(sol)
+    if tracker is not None:
+        sol.t_events, sol.y_events = tracker.finalize()
+    return sol
+
+
+def solve_ivp_symp_implicit(
+    y_dot: Callable,
+    t_span: tuple,
+    y0: ArrayLike,
+    params: Parameters,
+    t_eval: Optional[ArrayLike] = None,
+    command: Optional[Callable] = None,
+    events: Optional[Union[Callable, Sequence[Callable]]] = None,
+    exact_t_eval: bool = False,
+    store_trajectory: bool = True,
+    _step_observer: Optional[Callable[[float, Any], None]] = None,
+) -> OdeSolution:
+    """
+    Solve a Hamiltonian IVP using an implicit Gauss-Legendre symplectic integrator
+    (`'IM2'`, `'GL4'`, or `'GL6'`).
+
+    Supports forward/backward integration, scalar/vectorized `events`, `command`,
+    `exact_t_eval=True`, and `store_trajectory=False` streaming mode.
+    """
+    if params is None or params.step == np.inf:
+        raise ValueError("Integration parameters (step) must be provided in 'params' argument.")
+
+    t0, tf = map(float, t_span)
+    t_eval_arr = np.asarray(t_eval, dtype=np.float64) if t_eval is not None else None
+    nstep, step_ = adjust_step(t_span, params.step, t_eval_arr)
+    integrator = _build_implicit_integrator(params.solver, step_, tol=params.tol, max_iter=params.max_iter)
+
+    y0_arr = np.asarray(y0)
+    dtype = np.result_type(y0_arr, np.float64)
+    y_ = y0_arr.astype(dtype, copy=True).ravel()
+
+    times = np.linspace(t0, tf, nstep + 1)
+    if t_eval_arr is None:
+        t_eval_arr = times.copy()
+
+    if store_trajectory:
+        t_out = np.empty(t_eval_arr.shape, dtype=np.float64)
+        y_out = np.empty(y_.shape + t_out.shape, dtype=dtype)
+        y_out[:] = np.nan
+        eval_indices = _match_eval_indices(times, t_eval_arr)
+        n_eval_pts = len(t_eval_arr)
+    else:
+        y0_host = y_.copy()
+        y_last_host = y_.copy()
+        eval_indices = None
+        n_eval_pts = 0
+
+    event_list = _normalize_events(events)
+    tracker: Optional[_EventTracker] = None
+    if event_list is not None:
+        tracker = _EventTracker(event_list, t0, y_, y_.shape, dtype)
+
+        def _substep_imp(dt_sub: float, t_start: float, y_start: NDArray) -> NDArray:
+            sub_integ = integrator.with_step(dt_sub)
+            return sub_integ._integrate_onestep(t_start, y_start.copy(), y_dot)[1]
+
+    count = 0
+    terminated = False
+    t_final = t0
+    for step_idx, t in enumerate(times):
+        t_val = float(t)
+        t_final = t_val
+        if store_trajectory:
+            while count < n_eval_pts and eval_indices[count] == step_idx:
+                t_target = float(t_eval_arr[count])
+                dt_delta = t_target - t_val
+                if exact_t_eval and abs(dt_delta) > 1e-14:
+                    y_exact = integrator.with_step(dt_delta)._integrate_onestep(t_val, y_.copy(), y_dot)[1]
+                    t_out[count] = t_target
+                    y_out[..., count] = y_exact
+                else:
+                    t_out[count] = t_val
+                    y_out[..., count] = y_
+                count += 1
+        else:
+            y_last_host = y_.copy()
+
+        if _step_observer is not None:
+            _step_observer(t_val, y_)
+        if command is not None:
+            command(t_val, y_)
+
+        if step_idx < nstep:
+            y_prev = y_.copy() if tracker is not None else None
+            y_ = integrator._integrate_onestep(t_val, y_, y_dot)[1]
+            if tracker is not None:
+                t_next = float(times[step_idx + 1])
+                if tracker.check_step(
+                    t_val, t_next, step_, y_prev, y_,
+                    _substep_imp, lambda arr: arr,
+                ):
+                    terminated = True
+                    t_final = t_next
+                    if not store_trajectory:
+                        y_last_host = y_.copy()
+                    break
+
+    if store_trajectory:
+        if terminated:
+            t_out = t_out[:count]
+            y_out = y_out[..., :count]
+    else:
+        t_out = np.array([t0, t_final], dtype=np.float64)
+        y_out = np.stack((y0_host, y_last_host), axis=-1)
+
+    sol = OdeSolution(t=t_out, y=y_out, step=step_)
+    if tracker is not None:
+        sol.t_events, sol.y_events = tracker.finalize()
+    return sol

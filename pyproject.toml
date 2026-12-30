@@ -5,16 +5,19 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+pyhamsys = ["py.typed"]
+
 [project]
 name = "pyhamsys"
-version = "0.90"
+version = "1.0"
 license = {text = "BSD-2-Clause"}
 keywords = ["Hamiltonian", "symplectic integrators", "ODE solver"]
 authors = [
-  {name="Cristel Chandre", email="cristel.chandre@cnrs.fr"},
+  {name = "Cristel Chandre", email = "cristel.chandre@cnrs.fr"},
 ]
 maintainers = [
-  {name="Cristel Chandre", email="cristel.chandre@cnrs.fr"},
+  {name = "Cristel Chandre", email = "cristel.chandre@cnrs.fr"},
 ]
 description = "Some tools for Hamiltonian systems"
 readme = "README.md"
@@ -24,20 +27,35 @@ classifiers = [
     "Intended Audience :: Education",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
+    "Typing :: Typed",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Mathematics",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Physics",
-    "Topic :: Scientific/Engineering :: Astronomy"
+    "Topic :: Scientific/Engineering :: Astronomy",
 ]
 dependencies = [
-	"numpy",
-  "sympy",
-	"scipy",
-  "scikit-learn",
-  "matplotlib"
+    "numpy",
+    "scipy",
 ]
+
+[project.optional-dependencies]
+symbolic = ["sympy"]
+plot = ["matplotlib"]
+docs = ["mkdocs", "mkdocs-material", "mkdocstrings[python]"]
+all = ["sympy", "matplotlib"]
+dev = ["pytest", "ruff", "mypy", "sympy", "matplotlib"]
 
 [project.urls]
 Homepage = "http://github.com/cchandre/pyhamsys"
 GitHub = "http://github.com/cchandre/pyhamsys"
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.mypy]
+python_version = "3.9"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = false

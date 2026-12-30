@@ -37,12 +37,10 @@ N = 50  						# number of trajectories
 nf = 1000						# number of points on the Poincaré section per trajectory
 
 ## Hamiltonian system
-def hamiltonian(*z):
-	q, p, t = z[:N], z[N:], z[-1]
-	return sum([p_**2 / 2 + epsilon * sp.cos(q_ - t) + sp.cos(q_) for q_, p_ in zip(q, p)])
+hamiltonian = lambda q, p, t: p**2 / 2 + epsilon * (sp.cos(q - t) + sp.cos(q))
 
-hs = HamSys(ndof=N)
-hs.compute_vector_field(hamiltonian)
+hs = HamSys(ndof=N + 0.5)
+hs.compute_vector_field(hamiltonian, vectorized=True)
 	
 ## Initial conditions
 x0 = 2 * np.pi * np.random.random(N)

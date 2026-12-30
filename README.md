@@ -10,6 +10,10 @@ Installation within a Python virtual environment:
 ```
 python3 -m pip install pyhamsys
 ```
+Optional extras are available for symbolic differentiation (`sympy`) and plotting (`matplotlib`):
+```
+python3 -m pip install "pyhamsys[all]"
+```
 For more information on creating a Python virtual environment, click [here](https://realpython.com/python-virtual-environments-a-primer/). For a summary with the main steps, click [here](https://github.com/cchandre/HamLorenz/wiki/Python-Virtual-Environment-Primer).
 
 
@@ -32,17 +36,24 @@ Pre-defined integrators are:
     - `M4` (order 4, all-purpose)
 - From [Omelyan, Mryglod, Folk, Comput. Phys. Commun. 146, 188 (2002)](https://doi.org/10.1016/S0010-4655(02)00451-4): 
     - `EFRL` (order 4) optimized for *H* = *A* + *B*
-    - `PEFRL` and `VEFRL` (order 4) optimized for *H* = *A*(*p*) + *B*(*q*). For `PEFRL`, *chi* should be exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>). For `VEFRL`, *chi* should be exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>).
+    - `PEFRL` and `VEFRL` (order 4) optimized for *H* = *A*(*p*) + *B*(*q*). Under state-map composition (*chi*(*h*, *t*, *y*) = exp(*h* X<sub>2</sub>) exp(*h* X<sub>1</sub>) *y*, applying *X*<sub>1</sub> first then *X*<sub>2</sub>): for `PEFRL`, *chi* should apply *A* first then *B*, i.e., exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>); for `VEFRL`, *chi* should apply *B* first then *A*, i.e., exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>).
 - From [Blanes, Moan, J. Comput. Appl. Math. 142, 313 (2002)](https://doi.org/10.1016/S0377-0427(01)00492-7):
     - `BM4` (order 4, all-purpose) refers to S<sub>6</sub> 
     - `BM6` (order 6, all-purpose) refers to S<sub>10</sub>
-    - `RKN4b` (order 4) refers to SRKN<sub>6</sub><sup>*b*</sup> optimized for *H* = *A*(*p*) + *B*(*q*). Here *chi* should be exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>).
-    - `RKN6b` (order 6) refers to SRKN<sub>11</sub><sup>*b*</sup> optimized for *H* = *A*(*p*) + *B*(*q*). Here *chi* should be exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>).
-    - `RKN6a` (order 6) refers to SRKN<sub>14</sub><sup>*a*</sup> optimized for *H* = *A*(*p*) + *B*(*q*). Here *chi* should be exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>).
+    - `RKN4b` (order 4) refers to SRKN<sub>6</sub><sup>*b*</sup> optimized for *H* = *A*(*p*) + *B*(*q*). Here *chi* should apply *B* first then *A*, i.e., exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>).
+    - `RKN6b` (order 6) refers to SRKN<sub>11</sub><sup>*b*</sup> optimized for *H* = *A*(*p*) + *B*(*q*). Here *chi* should apply *B* first then *A*, i.e., exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>).
+    - `RKN6a` (order 6) refers to SRKN<sub>14</sub><sup>*a*</sup> optimized for *H* = *A*(*p*) + *B*(*q*). Here *chi* should apply *A* first then *B*, i.e., exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>).
 - From [Blanes, Casas, Farrés, Laskar, Makazaga, Murua, Appl. Numer. Math. 68, 58 (2013)](http://dx.doi.org/10.1016/j.apnum.2013.01.003):
-    - `ABA104` (order (10,4)) optimized for *H* = *A* + &epsilon; *B*. Here *chi* should be exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>).
-    - `ABA864` (order (8,6,4)) optimized for *H* = *A* + &epsilon; *B*. Here *chi* should be exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>).
-    - `ABA1064` (order (10,6,4)) optimized for *H* = *A* + &epsilon; *B*. Here *chi* should be exp(*h* X<sub>A</sub>)exp(*h* X<sub>B</sub>). 
+    - `ABA104` (order (10,4)) optimized for *H* = *A* + &epsilon; *B*. Here *chi* should apply *A* first then *B*, i.e., exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>).
+    - `ABA864` (order (8,6,4)) optimized for *H* = *A* + &epsilon; *B*. Here *chi* should apply *A* first then *B*, i.e., exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>).
+    - `ABA1064` (order (10,6,4)) optimized for *H* = *A* + &epsilon; *B*. Here *chi* should apply *A* first then *B*, i.e., exp(*h* X<sub>B</sub>)exp(*h* X<sub>A</sub>).
+- Implicit Gauss–Legendre symplectic Runge–Kutta methods (`IMPLICIT_METHODS`, A-stable, exact preservation of quadratic invariants, no phase-space doubling):
+    - `IM2` (1-stage Implicit Midpoint, order 2)
+    - `GL4` (2-stage Gauss–Legendre, order 4)
+    - `GL6` (3-stage Gauss–Legendre, order 6)
+- Custom splitting coefficients and processed integrators:
+    - `SymplecticIntegrator.from_coefficients(alpha_s, step, processor=..., processor_inv=...)` can be passed directly as `params.solver`.
+    - `make_verlet_corrector(dT_dp, dV_dq)` provides a time-symmetric Wisdom–Holman corrector for processed `Verlet`. 
     
 All-purpose integrators are for any splitting of the Hamiltonian *H*=&sum;<sub>*k*</sub> *A*<sub>*k*</sub> in any order of the functions *A*<sub>*k*</sub>. Otherwise, the order of the operators is specified for each integrator. These integrators are used in the functions `solve_ivp_symp` and `solve_ivp_sympext` by specifying the entry `method` (default is `BM4`). 
 
@@ -68,8 +79,11 @@ The `HamSys` class provides a robust framework for defining and integrating Hami
 - `coupling` (for exended phases space with the restraint as in [3]) : callable, optional   
   	A function of (*h*, *y*, &omega;) which advances *y* from time *t* to *t*+*h* for the coupling Hamiltonian $\omega (y - \bar{y})^2/2$. This function is already computed for the types btype='pq' and 'psi'. For any other type, it should be provided. 
 
+- `invariants` : dict or sequence of callables of (*t*, *y*), optional
+  Additional conserved quantities (e.g., angular momentum, $\|\psi\|^2$, Casimirs) whose maximum drift is tracked and reported in `sol.invariants_err`.
+
 ### Functions
-- `compute_vector_field` : from a callable function (Hamiltonian in canonical coordinates) written with symbolic variables ([SymPy](https://www.sympy.org/en/index.html)), computes the vector fields, `y_dot` and `k_dot`.
+- `compute_vector_field` : from a callable function (Hamiltonian in canonical `'pq'` or complex `'psi'` coordinates) written with symbolic variables ([SymPy](https://www.sympy.org/en/index.html)), computes the vector fields, `y_dot` and `k_dot`.
 
 	Determine Hamilton's equations of motion from a given scalar function &ndash;the Hamiltonian&ndash; *H*(*q*, *p*, *t*) where *q* and *p* are respectively positions and momenta. However, it is preferrable to code explicitly and optimize `y_dot` and `k_dot`. For systems with *n* degrees of freedom, the Hamiltonian should be of the form $$H(q_1,\ldots,q_n,p_1,\ldots,p_n,t)$$ (see [Example 1](./Examples/Example1_short.py)).
 
@@ -78,8 +92,20 @@ The `HamSys` class provides a robust framework for defining and integrating Hami
 		Function *H*(*q*, *p*, *t*) &ndash;the Hamiltonian expressed in symbolic variables&ndash;, expressed using [SymPy](https://www.sympy.org/en/index.html) functions.
 	- `output` : bool, optional   
 		If True, displays the equations of motion. Default is False.
+	- `check_energy` : bool, optional
+		If True and the system is explicitly time-dependent, computes `k_dot` = -&part;*H*/&part;*t*. Default is True.
+	- `compute_jacobian` : bool, optional
+		If True, also computes `y_dot_lyap` symbolically for use in `compute_lyapunov`. Default is False.
+	- `vectorized` : bool, optional
+		If True, compiles a 1-DOF symbolic Hamiltonian *H*(*q*, *p*, *t*) into vectorized NumPy callables broadcast across multiple trajectories. Default is False.
 	
-	The function `compute_vector_field` determines the HamSys function attributes `y_dot` and `k_dot` to be used in `solve_ivp_sympext`. The derivatives are computed symbolically using SymPy.
+	The function `compute_vector_field` determines the HamSys function attributes `y_dot` and `k_dot` (and automatically configures `chi` and `chi_star` when *H* is separable in (*q*, *p*)).
+
+- `set_separable_splitting` : configures `chi` and `chi_star` for separable Hamiltonians *H*(*q*, *p*, *t*) = *T*(*p*) + *V*(*q*, *t*) from gradients (`dT_dp`, `dV_dq`, and optional `dV_dt`) so `integrate(..., extension=False)` works without writing custom splitting wrappers.
+
+- `compute_lyapunov` : computes Lyapunov exponents via periodic QR re-orthonormalization for either `n` uncoupled 1-DOF trajectories (`coupled=False`, default) or a general coupled multi-DOF system (`coupled=True`).
+
+- `save_data` : saves metadata, integration parameters, and results to `.mat` (default) or `.npz` (`fmt='npz'` or `.npz` filename extension).
 
 - `integrate` : callable   
     Integrate the Hamiltonian system using either a pre-defined **symplectic solver** (see above for a complete list) or a **standard IVP solver** ('RK23', 'RK45', 'DOP853', 'Radau', 'BDF', 'LSODA'). Supports optional *symplectic extension* and *energy conservation checks*.
@@ -87,11 +113,17 @@ The `HamSys` class provides a robust framework for defining and integrating Hami
    - **z0** (`array_like`)  
   Initial condition(s) of the system.
    - **t_eval** (`array_like`)  
-  Times at which the solution is evaluated and stored.
+  Times at which the solution is evaluated and stored (strictly increasing for forward integration or strictly decreasing for backward integration).
    - **params** (`Parameters`)   
   Parameters for the integration of the Hamiltonian system. Step must be provided. 
    - **command** (void function of (*t*, *y*), optional)    
 	Void function to be run at each step size (e.g., plotting an observable associated with the state vector *y*, modify global or mutable variables, or register specific events).
+   - **events** (callable or list of callables of (*t*, *y*), optional)
+	Event functions with optional `.terminal` and `.direction` attributes (supported by both IVP and symplectic solvers, populating `sol.t_events` and `sol.y_events`). Also supports 1-D vector-valued event functions for per-trajectory Poincaré sections.
+   - **exact_t_eval** (`bool`, optional, default=`False`)
+	If `True`, evaluates non-uniform `t_eval` points at exact timestamps via temporary fractional symplectic steps without perturbing the uniform main grid.
+   - **store_trajectory** (`bool`, optional, default=`True`)
+	If `False`, runs in memory-bounded streaming mode (keeping only initial and final states while still executing `command`, `events`, energy checks, and `invariants`).
 
    #### Parameters
   The integration parameters are defined through an element **params** of the dataclass `Parameters` of `pyHamSys`. See examples for its usage. Below are all the possible parameters to tune.   
@@ -113,7 +145,7 @@ The `HamSys` class provides a robust framework for defining and integrating Hami
   space. Possibilities include `symmetric` and `midpoint`. 
    - **omega** (`float`, optional, default=None)  
   Restraint parameter for symplectic extension solvers as in [4].
-   - **diss** (`float`, optional, default=`0`)   
+   - **diss** (`float`, optional, default=`None`)   
   Dissipative coefficient for improved accuracy when time steps are too large.
   - **max_iter** (`int`, optional, default=100)   
   Maximum number of iterations for the implict determination of the symmetric projection.
@@ -171,7 +203,7 @@ plt.plot(sol.y[0], sol.y[1])
 plt.show()
 
 ```
-For more examples, click [Examples](./Examples)
+For more examples, click [Examples](./Examples), and see [benchmarks/benchmark_integrators.py](./benchmarks/benchmark_integrators.py) for integrator accuracy/speed comparisons and diagnostic helpers (`check_symplecticity`, `estimate_order`).
 
 ---
 

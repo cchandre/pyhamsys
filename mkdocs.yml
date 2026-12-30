@@ -1,0 +1,17 @@
+site_name: pyHamSys
+site_description: Python library for modeling, analyzing, and integrating Hamiltonian systems
+repo_url: https://github.com/cchandre/pyhamsys
+
+theme:
+  name: material
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+
+nav:
+  - Home: index.md
+  - API Reference: api.md

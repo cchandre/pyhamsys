@@ -27,7 +27,7 @@ pyHamSys implements four families of ODE solvers tailored to Hamiltonian dynamic
 
 A splitting integrator composes a basic first-order step $\chi(h, t, y)$ and its adjoint $\chi^*(h, t, y) = \chi(-h, \cdot)^{-1}$ symmetrically:
 
-$$\Psi_h = \chi^*(\alpha_0 h) \circ \chi(\alpha_1 h) \circ \cdots \circ \chi^*(\alpha_1 h) \circ \chi(\alpha_0 h)$$
+$`\Psi_h = \chi^*(\alpha_0 h) \circ \chi(\alpha_1 h) \circ \cdots \circ \chi^*(\alpha_1 h) \circ \chi(\alpha_0 h)`$
 
 Because $\chi(\alpha_0 h)$ is applied **first** and $\chi^*(\alpha_0 h)$ is applied **last**, the sub-flow applied **first inside `chi`** becomes the outermost operator in the palindromic splitting:
 
@@ -45,7 +45,7 @@ Because $\chi(\alpha_0 h)$ is applied **first** and $\chi^*(\alpha_0 h)$ is appl
 | `Verlet` | 2 | 1 | All-purpose | Any | Störmer–Verlet / Strang |
 | `M2` | 2 | 2 | All-purpose | Any | McLachlan (1995) |
 | `FR` | 4 | 3 | All-purpose | Any | Forest & Ruth (1990) |
-| `Yo#` | even `# >= 2` | $3^{\#/2 - 1}$ | All-purpose | Any | Yoshida (1990) |
+| `Yo#` | even `n >= 2` | $3^{n/2 - 1}$ | All-purpose | Any | Yoshida (1990) |
 | `Yos6` | 6 | 7 | All-purpose | Any | Yoshida (1990), Table 1 Sol. A |
 | `M4` | 4 | 5 | All-purpose | Any | McLachlan (1995) |
 | `EFRL` | 4 | 4 | $H = A + B$ | Any | Omelyan et al. (2002) |

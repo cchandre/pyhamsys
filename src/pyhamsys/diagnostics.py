@@ -99,11 +99,11 @@ def check_symplecticity(
 
         M = np.empty((d, d), dtype=np.float64)
         for j in range(d):
-            yp = y_real.copy()
-            ym = y_real.copy()
-            yp[j] += eps
-            ym[j] -= eps
-            M[:, j] = (_eval_psi(yp) - _eval_psi(ym)) / (2.0 * eps)
+            yp_psi = y_real.copy()
+            ym_psi = y_real.copy()
+            yp_psi[j] += eps
+            ym_psi[j] -= eps
+            M[:, j] = (_eval_psi(yp_psi) - _eval_psi(ym_psi)) / (2.0 * eps)
 
     J = np.zeros((d, d), dtype=np.float64)
     J[:n, n:] = np.eye(n)

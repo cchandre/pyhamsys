@@ -560,16 +560,15 @@ def solve_ivp_symp(
     def _to_physical(t_val: float, y_k):
         return proc_inv(step_, t_val, y_k) if proc_inv is not None else y_k
 
-    times = np.linspace(t0, tf, nstep + 1)
-    if t_eval_arr is None:
-        t_eval_arr = times.copy()
+    times = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
+    t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
 
     if store_trajectory:
-        t_out = np.empty(t_eval_arr.shape, dtype=np.float64)
+        t_out = np.empty(t_eval_pts.shape, dtype=np.float64)
         y_out = np.empty(y_.shape + t_out.shape, dtype=to_numpy(y_).dtype)
         y_out[:] = np.nan
-        eval_indices = _match_eval_indices(times, t_eval_arr)
-        n_eval_pts = len(t_eval_arr)
+        eval_indices = _match_eval_indices(times, t_eval_pts)
+        n_eval_pts = len(t_eval_pts)
     else:
         t_out = np.array([t0, t0], dtype=np.float64)
         y0_host = to_numpy(y_).copy()
@@ -608,7 +607,7 @@ def solve_ivp_symp(
             if store_trajectory:
                 while count < n_eval_pts and eval_indices[count] == step_idx:
                     assert y_phys is not None
-                    t_target = float(t_eval_arr[count])
+                    t_target = float(t_eval_pts[count])
                     dt_delta = t_target - t_val
                     if exact_t_eval and abs(dt_delta) > 1e-14:
                         y_exact = integrator.with_step(dt_delta)._integrate_onestep(
@@ -953,17 +952,16 @@ def solve_ivp_sympext(
             return xp.asarray(res.x), True
         return xp.zeros(m, dtype=dtype), False
 
-    times = np.linspace(t0, tf, nstep + 1)
-    if t_eval_arr is None:
-        t_eval_arr = times.copy()
+    times = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
+    t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
 
     host_dtype = np.complex128 if hs._complex else np.float64
     if store_trajectory:
-        t_out = np.empty(t_eval_arr.shape, dtype=np.float64)
+        t_out = np.empty(t_eval_pts.shape, dtype=np.float64)
         y_out = np.empty((y_.size,) + t_out.shape, dtype=host_dtype)
         y_out[:] = np.nan
-        eval_indices = _match_eval_indices(times, t_eval_arr)
-        n_eval_pts = len(t_eval_arr)
+        eval_indices = _match_eval_indices(times, t_eval_pts)
+        n_eval_pts = len(t_eval_pts)
     else:
         y0_ext_host = to_numpy(y_).copy()
         y_last_ext_host = y0_ext_host.copy()
@@ -997,7 +995,7 @@ def solve_ivp_sympext(
             t_final = t_val
             if store_trajectory:
                 while count < n_eval_pts and eval_indices[count] == step_idx:
-                    t_target = float(t_eval_arr[count])
+                    t_target = float(t_eval_pts[count])
                     dt_delta = t_target - t_val
                     if exact_t_eval and abs(dt_delta) > 1e-14:
                         y_exact = integrator.with_step(dt_delta)._integrate_onestep(
@@ -1113,18 +1111,17 @@ def solve_ivp_symp_implicit(
 
     y0_arr = np.asarray(y0)
     dtype = np.result_type(y0_arr, np.float64)
-    y_ = y0_arr.astype(dtype, copy=True).ravel()
+    y_: NDArray[Any] = y0_arr.astype(dtype, copy=True).ravel()
 
-    times = np.linspace(t0, tf, nstep + 1)
-    if t_eval_arr is None:
-        t_eval_arr = times.copy()
+    times = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
+    t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
 
     if store_trajectory:
-        t_out = np.empty(t_eval_arr.shape, dtype=np.float64)
+        t_out = np.empty(t_eval_pts.shape, dtype=np.float64)
         y_out = np.empty(y_.shape + t_out.shape, dtype=dtype)
         y_out[:] = np.nan
-        eval_indices = _match_eval_indices(times, t_eval_arr)
-        n_eval_pts = len(t_eval_arr)
+        eval_indices = _match_eval_indices(times, t_eval_pts)
+        n_eval_pts = len(t_eval_pts)
     else:
         y0_host = y_.copy()
         y_last_host = y_.copy()
@@ -1150,7 +1147,7 @@ def solve_ivp_symp_implicit(
             t_final = t_val
             if store_trajectory:
                 while count < n_eval_pts and eval_indices[count] == step_idx:
-                    t_target = float(t_eval_arr[count])
+                    t_target = float(t_eval_pts[count])
                     dt_delta = t_target - t_val
                     if exact_t_eval and abs(dt_delta) > 1e-14:
                         y_exact = integrator.with_step(dt_delta)._integrate_onestep(t_val, y_.copy(), y_dot)[1]

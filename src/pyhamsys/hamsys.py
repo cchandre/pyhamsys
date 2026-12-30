@@ -825,21 +825,21 @@ class HamSys:
                 return xp.sort(lyap_sum / t)
 
             n = len(z0_arr) // 2
-            lyap_sum = xp.zeros((2, n), dtype=xp.float64)
+            lyap_sum_u = xp.zeros((2, n), dtype=xp.float64)
             z = xp.concatenate((z0_arr, xp.ones(n), xp.zeros(n), xp.zeros(n), xp.ones(n)), axis=None)
             for step_i in range(n_steps):
                 z_next = _advance(t, t + reortho_dt, z)
                 y_part = z_next[:2 * n]
-                Q = xp.moveaxis(z_next[2 * n:].reshape((2, 2, n)), -1, 0)
+                Q_u = xp.moveaxis(z_next[2 * n:].reshape((2, 2, n)), -1, 0)
                 for i in range(n):
-                    q_mat, r_mat = xp.linalg.qr(Q[i])
-                    lyap_sum[:, i] += xp.log(xp.abs(xp.diag(r_mat)))
-                    Q[i] = q_mat
+                    q_mat, r_mat = xp.linalg.qr(Q_u[i])
+                    lyap_sum_u[:, i] += xp.log(xp.abs(xp.diag(r_mat)))
+                    Q_u[i] = q_mat
                 t += reortho_dt
-                z = xp.concatenate((y_part, xp.moveaxis(Q, 0, -1)), axis=None)
+                z = xp.concatenate((y_part, xp.moveaxis(Q_u, 0, -1)), axis=None)
                 pbar.update(step_i + 1)
             params.logger.info(f"Computation finished in {format_duration(time.perf_counter() - start)}")
-            return xp.sort(lyap_sum / t, axis=0)
+            return xp.sort(lyap_sum_u / t, axis=0)
         finally:
             pbar.close()
 

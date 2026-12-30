@@ -28,7 +28,7 @@
 from collections.abc import Callable
 import math
 import re
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -529,12 +529,12 @@ class ImplicitSymplecticIntegrator:
         # 2) Simplified Newton with single LU factorization of I - h * (A kron J)
         if not converged:
             try:
-                J = (
+                J: NDArray[Any] = (
                     np.asarray(jac(t + 0.5 * h, y), dtype=dtype).reshape((d, d))
                     if jac is not None
                     else self._estimate_jacobian(t + 0.5 * h, y, y_dot, dtype)
                 )
-                M = np.eye(s * d, dtype=dtype) - h * np.kron(self.A, J)
+                M = np.eye(s * d, dtype=dtype) - h * cast(Any, np.kron)(self.A, J)
                 lu_piv = lu_factor(M)
                 for _ in range(self.max_iter):
                     res_mat = np.empty_like(K)

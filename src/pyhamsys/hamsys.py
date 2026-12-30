@@ -25,6 +25,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -32,7 +33,7 @@ from functools import partial
 import logging
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any
 
 import numpy as xp
 from numpy.typing import ArrayLike
@@ -64,13 +65,13 @@ from .solvers import (
 
 
 def _normalize_invariants(
-    invariants: Optional[Union[Mapping[str, Callable], Sequence[Callable]]]
-) -> Dict[str, Callable]:
+    invariants: Mapping[str, Callable] | Sequence[Callable] | None
+) -> dict[str, Callable]:
     if invariants is None:
         return {}
     if isinstance(invariants, Mapping):
         return dict(invariants)
-    out: Dict[str, Callable] = {}
+    out: dict[str, Callable] = {}
     for idx, fn in enumerate(invariants):
         name = getattr(fn, '__name__', f'inv_{idx}')
         if name == '<lambda>' or name in out:
@@ -90,12 +91,22 @@ def _strip_k_from_y_events(y_events):
 
 
 class HamSys:
+    y_dot: Callable
+    k_dot: Callable
+    hamiltonian: Callable
+    chi: Callable
+    chi_star: Callable
+    y_dot_lyap: Callable
+    chi_lyap: Callable
+    chi_lyap_star: Callable
+    coupling: Callable
+
     def __init__(
         self,
         ndof: float = 1,
         btype: str = 'pq',
-        invariants: Optional[Union[Mapping[str, Callable], Sequence[Callable]]] = None,
-        **kwargs: Optional[Callable],
+        invariants: Mapping[str, Callable] | Sequence[Callable] | None = None,
+        **kwargs: Callable | None,
     ) -> None:
         if ndof < 1 or (ndof * 2) % 1 != 0:
             raise ValueError('Number of degrees of freedom should be a positive integer or half-integer (>= 1).')
@@ -105,14 +116,15 @@ class HamSys:
         self._ysplit = 4 if btype == 'pq' else 2
         self._complex = (btype == 'psi')
         self._separable_tracks_k = False
-        self.invariants: Dict[str, Callable] = _normalize_invariants(invariants)
+        self.invariants: dict[str, Callable] = _normalize_invariants(invariants)
         for key, value in kwargs.items():
             if value is not None:
                 setattr(self, key, value)
 
     def __repr__(self) -> str:
         ndof_val = self._ndof + 0.5 if self._time_dependent else self._ndof
-        hooks = [h for h in ('y_dot', 'k_dot', 'hamiltonian', 'chi', 'chi_star', 'y_dot_lyap', 'coupling') if hasattr(self, h)]
+        hook_names = ('y_dot', 'k_dot', 'hamiltonian', 'chi', 'chi_star', 'y_dot_lyap', 'coupling')
+        hooks = [h for h in hook_names if hasattr(self, h)]
         inv_s = f", invariants={list(self.invariants.keys())}" if self.invariants else ""
         return f"HamSys(ndof={ndof_val}, btype='{self.btype}', hooks={hooks}{inv_s})"
 
@@ -122,7 +134,9 @@ class HamSys:
             ys.append(y[-1])
         return ys
 
-    def _create_function(self, t: float, y: xp.ndarray, eqn: Callable, scalar: bool = False) -> Union[float, xp.ndarray]:
+    def _create_function(
+        self, t: float, y: xp.ndarray, eqn: Callable, scalar: bool = False
+    ) -> float | xp.ndarray:
         q, p = xp.split(y, 2)
         res = eqn(*q, *p, t)
         if scalar:
@@ -131,7 +145,7 @@ class HamSys:
 
     def _create_vectorized_function(
         self, t: float, y: xp.ndarray, eqn: Callable, sum_scalar: bool = False
-    ) -> Union[float, xp.ndarray]:
+    ) -> float | xp.ndarray:
         q, p = xp.split(y, 2)
         res = eqn(q, p, t)
         if sum_scalar:
@@ -143,7 +157,7 @@ class HamSys:
 
     def _create_psi_function(
         self, t: float, y: xp.ndarray, eqn: Callable, scalar: bool = False
-    ) -> Union[float, complex, xp.ndarray]:
+    ) -> float | complex | xp.ndarray:
         psi = xp.asarray(y, dtype=xp.complex128)
         psic = xp.conj(psi)
         res = eqn(*psi, *psic, t)
@@ -154,7 +168,7 @@ class HamSys:
 
     def _create_psi_vectorized_function(
         self, t: float, y: xp.ndarray, eqn: Callable, sum_scalar: bool = False
-    ) -> Union[float, complex, xp.ndarray]:
+    ) -> float | complex | xp.ndarray:
         psi = xp.asarray(y, dtype=xp.complex128)
         psic = xp.conj(psi)
         res = eqn(psi, psic, t)
@@ -177,7 +191,7 @@ class HamSys:
         self,
         dT_dp: Callable,
         dV_dq: Callable,
-        dV_dt: Optional[Callable] = None,
+        dV_dt: Callable | None = None,
         order: str = 'drift-kick',
     ) -> None:
         """
@@ -276,7 +290,9 @@ class HamSys:
                         return float(xp.sum(xp.asarray(dV_dt_raw(t_val, q_val), dtype=xp.float64)))
                 self.set_separable_splitting(
                     lambda p_val: xp.broadcast_to(xp.asarray(dT_dp_fn(p_val), dtype=xp.float64), p_val.shape),
-                    lambda t_val, q_val: xp.broadcast_to(xp.asarray(dV_dq_fn(t_val, q_val), dtype=xp.float64), q_val.shape),
+                    lambda t_val, q_val: xp.broadcast_to(
+                        xp.asarray(dV_dq_fn(t_val, q_val), dtype=xp.float64), q_val.shape
+                    ),
                     dV_dt=dV_dt_fn,
                 )
             if compute_jacobian:
@@ -365,8 +381,8 @@ class HamSys:
             val_h = val_h + xp.asarray(sol.k).reshape(-1)
         return xp.max(xp.abs(val_h - val_h[0])) if maxerror else val_h
 
-    def _compute_invariants_err(self, sol: OdeSolution, inv_map: Dict[str, Callable]) -> Dict[str, float]:
-        errs: Dict[str, float] = {}
+    def _compute_invariants_err(self, sol: OdeSolution, inv_map: dict[str, Callable]) -> dict[str, float]:
+        errs: dict[str, float] = {}
         for name, fn in inv_map.items():
             v0 = xp.asarray(fn(float(sol.t[0]), sol.y[:, 0]))
             max_drift = 0.0
@@ -385,8 +401,8 @@ class HamSys:
         z0: ArrayLike,
         t_eval: ArrayLike,
         params: Parameters,
-        command: Optional[Callable] = None,
-        events: Optional[Union[Callable, Sequence[Callable]]] = None,
+        command: Callable | None = None,
+        events: Callable | Sequence[Callable] | None = None,
         exact_t_eval: bool = False,
         store_trajectory: bool = True,
         **kwargs,
@@ -427,23 +443,25 @@ class HamSys:
             raise ValueError("In order to check energy for a time-dependent system, 'k_dot' must be provided.")
 
         if is_ivp and command is not None:
-            params.logger.warning("'command' callback is only supported for symplectic solvers and is ignored for IVP solvers.")
+            params.logger.warning(
+                "'command' callback is only supported for symplectic solvers and is ignored for IVP solvers."
+            )
 
         # Preserve Array API / GPU array types for explicit solvers; use NumPy for SciPy IVP / implicit
         z0_host = to_numpy(z0)
         t_eval_arr = xp.asarray(t_eval, dtype=xp.float64)
 
         # Online observer for streaming mode (store_trajectory=False)
-        online_e0 = [None]
-        online_max_err = [0.0]
-        online_inv0: Dict[str, Any] = {}
-        online_inv_err: Dict[str, float] = {name: 0.0 for name in inv_map}
+        online_e0: list[float | None] = [None]
+        online_max_err: list[float] = [0.0]
+        online_inv0: dict[str, Any] = {}
+        online_inv_err: dict[str, float] = {name: 0.0 for name in inv_map}
 
         def _make_observer(has_k_in_state: bool = False):
             if store_trajectory or (not params.check_energy and not inv_map):
                 return None
 
-            def _obs(t_val: float, y_state, k_val: Optional[float] = None):
+            def _obs(t_val: float, y_state, k_val: float | None = None):
                 y_h = to_numpy(y_state)
                 if has_k_in_state:
                     k_v = float(y_h[-1])
@@ -487,8 +505,8 @@ class HamSys:
                     for ev in ev_list:
                         def _wrap(t_v, z_v, _ev=ev):
                             return _ev(t_v, z_v[:-1])
-                        _wrap.terminal = getattr(ev, 'terminal', False)
-                        _wrap.direction = getattr(ev, 'direction', 0)
+                        setattr(_wrap, 'terminal', getattr(ev, 'terminal', False))
+                        setattr(_wrap, 'direction', getattr(ev, 'direction', 0))
                         wrapped_events.append(_wrap)
                     filtered_kwargs['events'] = wrapped_events
                 else:
@@ -524,8 +542,8 @@ class HamSys:
                 for ev in ev_list:
                     def _wrap_imp(t_v, z_v, _ev=ev):
                         return _ev(t_v, z_v[:-1])
-                    _wrap_imp.terminal = getattr(ev, 'terminal', False)
-                    _wrap_imp.direction = getattr(ev, 'direction', 0)
+                    setattr(_wrap_imp, 'terminal', getattr(ev, 'terminal', False))
+                    setattr(_wrap_imp, 'direction', getattr(ev, 'direction', 0))
                     imp_events.append(_wrap_imp)
             sol = solve_ivp_symp_implicit(
                 self._y_dot_ext if check_energy_ else self.y_dot,
@@ -591,8 +609,8 @@ class HamSys:
                 for ev in ev_list:
                     def _wrap_s(t_v, z_v, _ev=ev):
                         return _ev(t_v, z_v[:-1])
-                    _wrap_s.terminal = getattr(ev, 'terminal', False)
-                    _wrap_s.direction = getattr(ev, 'direction', 0)
+                    setattr(_wrap_s, 'terminal', getattr(ev, 'terminal', False))
+                    setattr(_wrap_s, 'direction', getattr(ev, 'direction', 0))
                     symp_events.append(_wrap_s)
             sol = solve_ivp_symp(
                 self.chi,
@@ -617,8 +635,8 @@ class HamSys:
                         else:
                             sol.err = None
                             params.logger.warning(
-                                "Energy check for time-dependent systems with extension=False requires k as the last state variable "
-                                "(or configure via set_separable_splitting with dV_dt)."
+                                "Energy check for time-dependent systems with extension=False requires k as the last "
+                                "state variable (or configure via set_separable_splitting with dV_dt)."
                             )
                     else:
                         sol.err = self._compute_energy(sol)
@@ -652,13 +670,13 @@ class HamSys:
         z0_list: Sequence[ArrayLike],
         t_eval: ArrayLike,
         params: Parameters,
-        max_workers: Optional[int] = None,
+        max_workers: int | None = None,
         executor: str = 'thread',
-        events: Optional[Union[Callable, Sequence[Callable]]] = None,
+        events: Callable | Sequence[Callable] | None = None,
         exact_t_eval: bool = False,
         store_trajectory: bool = True,
         **kwargs,
-    ) -> List[OdeSolution]:
+    ) -> list[OdeSolution]:
         """
         Integrate an ensemble of initial conditions `z0_list` sequentially or in parallel.
 
@@ -697,7 +715,7 @@ class HamSys:
 
         pbar = _ProgressBar(len(ic_list), enabled=params.progress, desc="Ensemble")
         start_wall = time.perf_counter()
-        results: List[OdeSolution] = []
+        results: list[OdeSolution] = []
         try:
             if max_workers == 1 or len(ic_list) <= 1:
                 for idx, z0_i in enumerate(ic_list):
@@ -822,10 +840,10 @@ class HamSys:
 
     def save_data(
         self,
-        params: Optional[Parameters] = None,
+        params: Parameters | None = None,
         filename: str = 'hamsys',
         author: str = '',
-        fmt: Optional[str] = None,
+        fmt: str | None = None,
         **results,
     ) -> Path:
         """

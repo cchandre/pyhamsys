@@ -35,9 +35,24 @@ def benchmark_pendulum():
         ("BM4 (split)", Parameters(step=step, solver='BM4', extension=False, check_energy=True, display=False)),
         ("BM6 (split)", Parameters(step=step, solver='BM6', extension=False, check_energy=True, display=False)),
         ("RKN6a (split)", Parameters(step=step, solver='RKN6a', extension=False, check_energy=True, display=False)),
-        ("BM4 ext (midpoint)", Parameters(step=step, solver='BM4', extension=True, projection='midpoint', check_energy=True, display=False)),
-        ("BM4 ext (symmetric)", Parameters(step=step, solver='BM4', extension=True, projection='symmetric', tol=1e-11, check_energy=True, display=False)),
-        ("BM4 ext (omega=20)", Parameters(step=step, solver='BM4', extension=True, omega=20.0, check_energy=True, display=False)),
+        (
+            "BM4 ext (midpoint)",
+            Parameters(
+                step=step, solver='BM4', extension=True, projection='midpoint',
+                check_energy=True, display=False,
+            ),
+        ),
+        (
+            "BM4 ext (symmetric)",
+            Parameters(
+                step=step, solver='BM4', extension=True, projection='symmetric',
+                tol=1e-11, check_energy=True, display=False,
+            ),
+        ),
+        (
+            "BM4 ext (omega=20)",
+            Parameters(step=step, solver='BM4', extension=True, omega=20.0, check_energy=True, display=False),
+        ),
         ("IM2 (implicit)", Parameters(step=step, solver='IM2', tol=1e-12, check_energy=True, display=False)),
         ("GL4 (implicit)", Parameters(step=step, solver='GL4', tol=1e-12, check_energy=True, display=False)),
         ("GL6 (implicit)", Parameters(step=step, solver='GL6', tol=1e-12, check_energy=True, display=False)),
@@ -78,7 +93,13 @@ def benchmark_henon_heiles():
     for label, params in (
         ("BM4 (split)", Parameters(step=step, solver='BM4', extension=False, check_energy=True, display=False)),
         ("RKN6a (split)", Parameters(step=step, solver='RKN6a', extension=False, check_energy=True, display=False)),
-        ("BM4 ext (symmetric)", Parameters(step=step, solver='BM4', extension=True, projection='symmetric', tol=1e-11, check_energy=True, display=False)),
+        (
+            "BM4 ext (symmetric)",
+            Parameters(
+                step=step, solver='BM4', extension=True, projection='symmetric',
+                tol=1e-11, check_energy=True, display=False,
+            ),
+        ),
         ("GL4 (implicit)", Parameters(step=step, solver='GL4', tol=1e-12, check_energy=True, display=False)),
         ("GL6 (implicit)", Parameters(step=step, solver='GL6', tol=1e-12, check_energy=True, display=False)),
     ):

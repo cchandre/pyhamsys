@@ -25,6 +25,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 import inspect
@@ -32,7 +33,7 @@ import logging
 import os
 import sys
 import time
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -121,8 +122,9 @@ class _ProgressBar:
         bar_len = 24
         filled = int(round(bar_len * frac))
         bar = "#" * filled + "-" * (bar_len - filled)
+        pct = 100.0 * frac
         sys.stderr.write(
-            f"\r        {self.desc}: [{bar}] {100.0 * frac:5.1f}% | {format_duration(elapsed)} | ETA {format_duration(eta)}"
+            f"\r        {self.desc}: [{bar}] {pct:5.1f}% | {format_duration(elapsed)} | ETA {format_duration(eta)}"
         )
         sys.stderr.flush()
 
@@ -196,7 +198,7 @@ def _match_eval_indices(times: NDArray[np.float64], t_eval: NDArray[np.float64])
 
 
 def _build_explicit_integrator(
-    solver: Union[str, SymplecticIntegrator], step: float
+    solver: str | SymplecticIntegrator, step: float
 ) -> SymplecticIntegrator:
     if isinstance(solver, SymplecticIntegrator):
         return solver.with_step(step)
@@ -204,7 +206,7 @@ def _build_explicit_integrator(
 
 
 def _build_implicit_integrator(
-    solver: Union[str, ImplicitSymplecticIntegrator],
+    solver: str | ImplicitSymplecticIntegrator,
     step: float,
     tol: float,
     max_iter: int,
@@ -214,7 +216,7 @@ def _build_implicit_integrator(
     return ImplicitSymplecticIntegrator(solver, step, tol=tol, max_iter=max_iter)
 
 
-def _normalize_events(events: Optional[Union[Callable, Sequence[Callable]]]) -> Optional[List[Callable]]:
+def _normalize_events(events: Callable | Sequence[Callable] | None) -> list[Callable] | None:
     if events is None:
         return None
     if callable(events):
@@ -246,16 +248,18 @@ class _EventTracker:
     strict chronological ordering when multiple terminal events fire in one step.
     """
 
-    def __init__(self, event_list: List[Callable], t0: float, y0_phys: NDArray, state_shape: Tuple[int, ...], dtype) -> None:
+    def __init__(
+        self, event_list: list[Callable], t0: float, y0_phys: NDArray, state_shape: tuple[int, ...], dtype
+    ) -> None:
         self.event_list = event_list
         self.state_shape = state_shape
         self.dtype = dtype
-        self.is_vector: List[bool] = []
-        self.vec_len: List[int] = []
-        self.t_events: List[Any] = []
-        self.y_events: List[Any] = []
-        self.terminal_counts: List[Optional[int]] = []
-        self.g_prev: List[NDArray[np.float64]] = []
+        self.is_vector: list[bool] = []
+        self.vec_len: list[int] = []
+        self.t_events: list[Any] = []
+        self.y_events: list[Any] = []
+        self.terminal_counts: list[int | None] = []
+        self.g_prev: list[NDArray[np.float64]] = []
 
         y0_host = to_numpy(y0_phys)
         for ev in event_list:
@@ -295,13 +299,13 @@ class _EventTracker:
         extract_phys: Callable[[Any], Any],
     ) -> bool:
         y_next_host = to_numpy(y_next_phys)
-        g_curr: List[NDArray[np.float64]] = []
+        g_curr: list[NDArray[np.float64]] = []
         for idx, ev in enumerate(self.event_list):
             val = np.asarray(ev(t_next, y_next_host), dtype=np.float64)
             g_curr.append(val.reshape(1) if not self.is_vector[idx] else val)
 
         # Collect all candidate crossings across all events and components
-        candidates: List[Tuple[float, int, int, float, NDArray]] = []
+        candidates: list[tuple[float, int, int, float, NDArray]] = []
         for idx, ev in enumerate(self.event_list):
             direction = getattr(ev, 'direction', 0)
             gp_arr = self.g_prev[idx]
@@ -334,7 +338,7 @@ class _EventTracker:
         # Process crossings in strict chronological order so the earliest terminal event wins
         candidates.sort(key=lambda item: item[0])
         triggered_terminal = False
-        terminal_s: Optional[float] = None
+        terminal_s: float | None = None
         for s_root, idx, comp, t_ev, y_ev in candidates:
             if terminal_s is not None and s_root > terminal_s + 1e-13:
                 break
@@ -354,9 +358,9 @@ class _EventTracker:
         self.g_prev = g_curr
         return triggered_terminal
 
-    def finalize(self) -> Tuple[List[Any], List[Any]]:
-        t_out: List[Any] = []
-        y_out: List[Any] = []
+    def finalize(self) -> tuple[list[Any], list[Any]]:
+        t_out: list[Any] = []
+        y_out: list[Any] = []
         empty_y = np.empty((0,) + self.state_shape, dtype=self.dtype)
         for idx in range(len(self.event_list)):
             if self.is_vector[idx]:
@@ -451,22 +455,24 @@ class Parameters:
             If True, display an inline progress bar during integration. Default is False.
     """
     step: float = np.inf
-    solver: Union[str, SymplecticIntegrator, ImplicitSymplecticIntegrator] = 'BM4'
+    solver: str | SymplecticIntegrator | ImplicitSymplecticIntegrator = 'BM4'
     extension: bool = False
     tol: float = 1e-8
     display: bool = True
     check_energy: bool = False
     max_iter: int = 100
-    projection: Optional[str] = None
-    omega: Optional[float] = None
-    diss: Optional[float] = None
+    projection: str | None = None
+    omega: float | None = None
+    diss: float | None = None
     progress: bool = False
+    if TYPE_CHECKING:
+        logger: _DisplayLogger
 
     def __post_init__(self):
         self.logger = _DisplayLogger(self.display)
 
 
-def adjust_step(t_span: tuple, step: float, t_eval: Optional[ArrayLike] = None) -> Tuple[int, float]:
+def adjust_step(t_span: tuple, step: float, t_eval: ArrayLike | None = None) -> tuple[int, float]:
     """
     Adjust the step size so that `tf - t0` is an exact integer multiple of `step_`.
 
@@ -504,13 +510,13 @@ def solve_ivp_symp(
     chi_star: Callable,
     t_span: tuple,
     y0: ArrayLike,
-    t_eval: Optional[ArrayLike] = None,
-    params: Optional[Parameters] = None,
-    command: Optional[Callable] = None,
-    events: Optional[Union[Callable, Sequence[Callable]]] = None,
+    t_eval: ArrayLike | None = None,
+    params: Parameters | None = None,
+    command: Callable | None = None,
+    events: Callable | Sequence[Callable] | None = None,
     exact_t_eval: bool = False,
     store_trajectory: bool = True,
-    _step_observer: Optional[Callable[[float, Any], None]] = None,
+    _step_observer: Callable[[float, Any], None] | None = None,
 ) -> OdeSolution:
     """
     Solve an initial value problem for a Hamiltonian system using an explicit
@@ -564,7 +570,7 @@ def solve_ivp_symp(
         n_eval_pts = 0
 
     event_list = _normalize_events(events)
-    tracker: Optional[_EventTracker] = None
+    tracker: _EventTracker | None = None
     if event_list is not None:
         y0_phys = to_numpy(y_)
         tracker = _EventTracker(event_list, t0, y0_phys, y_.shape, y0_phys.dtype)
@@ -651,12 +657,12 @@ def solve_ivp_sympext(
     t_span: tuple,
     y0: ArrayLike,
     params: Parameters,
-    t_eval: Optional[ArrayLike] = None,
-    command: Optional[Callable] = None,
-    events: Optional[Union[Callable, Sequence[Callable]]] = None,
+    t_eval: ArrayLike | None = None,
+    command: Callable | None = None,
+    events: Callable | Sequence[Callable] | None = None,
     exact_t_eval: bool = False,
     store_trajectory: bool = True,
-    _step_observer: Optional[Callable[[float, Any, Optional[float]], None]] = None,
+    _step_observer: Callable[[float, Any, float | None], None] | None = None,
 ) -> OdeSolution:
     """
     Solve an initial value problem for a Hamiltonian system using an explicit
@@ -676,13 +682,16 @@ def solve_ivp_sympext(
 
     check_energy_ = bool(params.check_energy and hs._time_dependent)
     end_idx = -1 if check_energy_ else None
-    projection = params.projection if params.projection is not None else (None if params.omega is not None else 'midpoint')
+    default_proj = None if params.omega is not None else 'midpoint'
+    projection = params.projection if params.projection is not None else default_proj
     omega, diss = params.omega, params.diss
 
     if not hasattr(hs, 'y_dot'):
         raise ValueError("The attribute 'y_dot' must be provided.")
     if check_energy_ and not hasattr(hs, 'k_dot'):
-        raise ValueError("In order to check energy for a time-dependent system, the attribute 'k_dot' must be provided.")
+        raise ValueError(
+            "In order to check energy for a time-dependent system, the attribute 'k_dot' must be provided."
+        )
     if params.check_energy and not hasattr(hs, 'hamiltonian'):
         raise ValueError("In order to check energy, the attribute 'hamiltonian' must be provided.")
 
@@ -899,11 +908,17 @@ def solve_ivp_sympext(
                 out_c = to_numpy(objective(mu_c))
                 return np.ascontiguousarray(out_c, dtype=np.complex128).view(np.float64)
 
+            broyden_opts = {
+                'fatol': params.tol,
+                'xatol': params.tol,
+                'maxiter': params.max_iter,
+                'jac_options': {'alpha': alpha},
+            }
             res = root(
                 real_objective,
                 np.ascontiguousarray(mu_host, dtype=np.complex128).view(np.float64),
                 method='broyden1',
-                options={'fatol': params.tol, 'xatol': params.tol, 'maxiter': params.max_iter, 'jac_options': {'alpha': alpha}},
+                options=broyden_opts,
             )
             if res.success:
                 return xp.asarray(np.ascontiguousarray(res.x, dtype=np.float64).view(np.complex128)), True
@@ -912,11 +927,17 @@ def solve_ivp_sympext(
         def host_objective(mu_h: NDArray[np.float64]) -> NDArray[np.float64]:
             return to_numpy(objective(xp.asarray(mu_h)))
 
+        broyden_opts = {
+            'fatol': params.tol,
+            'xatol': params.tol,
+            'maxiter': params.max_iter,
+            'jac_options': {'alpha': alpha},
+        }
         res = root(
             host_objective,
             mu_host,
             method='broyden1',
-            options={'fatol': params.tol, 'xatol': params.tol, 'maxiter': params.max_iter, 'jac_options': {'alpha': alpha}},
+            options=broyden_opts,
         )
         if res.success:
             return xp.asarray(res.x), True
@@ -946,7 +967,7 @@ def solve_ivp_sympext(
         return 0.5 * (y_ext[:m] + y_ext[m:two_m])
 
     event_list = _normalize_events(events)
-    tracker: Optional[_EventTracker] = None
+    tracker: _EventTracker | None = None
     if event_list is not None:
         tracker = _EventTracker(event_list, t0, to_numpy(_extract_phys(y_)), (m,), host_dtype)
 
@@ -1058,12 +1079,12 @@ def solve_ivp_symp_implicit(
     t_span: tuple,
     y0: ArrayLike,
     params: Parameters,
-    t_eval: Optional[ArrayLike] = None,
-    command: Optional[Callable] = None,
-    events: Optional[Union[Callable, Sequence[Callable]]] = None,
+    t_eval: ArrayLike | None = None,
+    command: Callable | None = None,
+    events: Callable | Sequence[Callable] | None = None,
     exact_t_eval: bool = False,
     store_trajectory: bool = True,
-    _step_observer: Optional[Callable[[float, Any], None]] = None,
+    _step_observer: Callable[[float, Any], None] | None = None,
 ) -> OdeSolution:
     """
     Solve a Hamiltonian IVP using an implicit Gauss-Legendre symplectic integrator
@@ -1101,7 +1122,7 @@ def solve_ivp_symp_implicit(
         n_eval_pts = 0
 
     event_list = _normalize_events(events)
-    tracker: Optional[_EventTracker] = None
+    tracker: _EventTracker | None = None
     if event_list is not None:
         tracker = _EventTracker(event_list, t0, y_, y_.shape, dtype)
 

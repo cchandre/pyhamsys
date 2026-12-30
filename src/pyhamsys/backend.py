@@ -28,13 +28,16 @@
 """Array backend utilities for NumPy, CuPy, JAX, and Python Array API arrays."""
 
 import importlib
+import logging
 from types import ModuleType
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
+_logger = logging.getLogger("pyhamsys")
 
-def get_array_module(arr: Any = None, backend: Optional[str] = None) -> ModuleType:
+
+def get_array_module(arr: Any = None, backend: str | None = None) -> ModuleType:
     """
     Return the array namespace module for `arr` or explicit `backend`.
 
@@ -62,8 +65,8 @@ def get_array_module(arr: Any = None, backend: Optional[str] = None) -> ModuleTy
     if hasattr(arr, '__array_namespace__') and not isinstance(arr, np.ndarray):
         try:
             return arr.__array_namespace__()
-        except Exception:
-            pass
+        except (AttributeError, TypeError, NotImplementedError) as exc:
+            _logger.debug("Falling back to numpy after __array_namespace__ failed: %s", exc)
     return np
 
 

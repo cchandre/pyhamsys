@@ -110,7 +110,9 @@ class TestExportsAndValidation(unittest.TestCase):
         self.assertEqual(d['solver'], 'BM4')
 
     def test_clean_keywords(self):
-        kw = clean_keywords({'events': 'ok', 'dense_output': True, 'atol': 1e-3, 'method': 'RK45', 'fun': None, 'unknown': 1})
+        kw = clean_keywords(
+            {'events': 'ok', 'dense_output': True, 'atol': 1e-3, 'method': 'RK45', 'fun': None, 'unknown': 1}
+        )
         self.assertEqual(kw, {'events': 'ok', 'dense_output': True})
 
 
@@ -178,7 +180,10 @@ class TestSymplecticIntegrator(unittest.TestCase):
         y0 = np.array([1.2, 0.7])
         e0 = y0[1] ** 2 / 2 - eps * np.cos(y0[0])
         for name in ('ABA104', 'ABA864', 'ABA1064'):
-            sol = solve_ivp_symp(chi_A_then_B, chi_star_A_then_B, (0.0, 2.0), y0, params=Parameters(step=0.5, solver=name, display=False))
+            sol = solve_ivp_symp(
+                chi_A_then_B, chi_star_A_then_B, (0.0, 2.0), y0,
+                params=Parameters(step=0.5, solver=name, display=False),
+            )
             err = abs((sol.y[1, -1] ** 2 / 2 - eps * np.cos(sol.y[0, -1])) - e0)
             self.assertLess(err, 1e-11, msg=f"{name} energy error too large: {err}")
 
@@ -223,7 +228,9 @@ class TestAdjustStepAndSymp(unittest.TestCase):
         y0 = np.array([1.2, 0.7])
         p_fwd = Parameters(step=0.1, solver='BM4', display=False)
         sol_f = solve_ivp_symp(chi, chi_star, (0.0, 2.0), y0, t_eval=np.linspace(0.0, 2.0, 11), params=p_fwd)
-        sol_b = solve_ivp_symp(chi, chi_star, (2.0, 0.0), sol_f.y[:, -1], t_eval=np.linspace(2.0, 0.0, 11), params=p_fwd)
+        sol_b = solve_ivp_symp(
+            chi, chi_star, (2.0, 0.0), sol_f.y[:, -1], t_eval=np.linspace(2.0, 0.0, 11), params=p_fwd
+        )
         self.assertLess(sol_b.step, 0)
         np.testing.assert_allclose(sol_b.y[:, -1], y0, atol=1e-12)
 
@@ -319,13 +326,17 @@ class TestAdjustStepAndSymp(unittest.TestCase):
 
         # Integer y0 and non-uniform t_eval with points closer than step_
         t_eval = np.array([0.0, 0.01, 0.02, 0.5, 1.0])
-        sol = solve_ivp_symp(chi, chi_star, (0, 1), np.asarray([3, 0]), t_eval=t_eval, params=Parameters(step=0.1, display=False))
+        sol = solve_ivp_symp(
+            chi, chi_star, (0, 1), np.asarray([3, 0]), t_eval=t_eval, params=Parameters(step=0.1, display=False)
+        )
         self.assertEqual(sol.y.shape, (2, 5))
         self.assertFalse(np.any(np.isnan(sol.y)))
         self.assertEqual(sol.t.dtype, np.float64)
 
         # List y0 and integer t_eval
-        sol2 = solve_ivp_symp(chi, chi_star, (0, 2), [1, 0], t_eval=np.array([0, 1, 2]), params=Parameters(step=0.1, display=False))
+        sol2 = solve_ivp_symp(
+            chi, chi_star, (0, 2), [1, 0], t_eval=np.array([0, 1, 2]), params=Parameters(step=0.1, display=False)
+        )
         self.assertEqual(sol2.t.dtype, np.float64)
         self.assertAlmostEqual(sol2.y[0, -1], np.cos(2.0), places=5)
 
@@ -454,7 +465,9 @@ class TestExtendedSympAndHamSys(unittest.TestCase):
             dict(projection='symmetric', tol=1e-10),
             dict(omega=10.0),
         ):
-            sol = hs.integrate(psi0, t_eval, Parameters(step=0.05, extension=True, check_energy=True, display=False, **kwargs))
+            sol = hs.integrate(
+                psi0, t_eval, Parameters(step=0.05, extension=True, check_energy=True, display=False, **kwargs)
+            )
             expected = psi0 * np.exp(-1j * omega0 * sol.t[-1])
             np.testing.assert_allclose(sol.y[:, -1], expected, atol=1e-5)
             self.assertLess(sol.err, 1e-5)
@@ -469,7 +482,9 @@ class TestExtendedSympAndHamSys(unittest.TestCase):
 
     def test_create_function_scalar_vs_vector_and_dissipation_and_command(self):
         hs = HamSys(ndof=1.5)
-        scalar_out = hs._create_function(0.5, np.array([1.0, 2.0]), lambda q, p, t: p ** 2 / 2 - np.cos(q - t), scalar=True)
+        scalar_out = hs._create_function(
+            0.5, np.array([1.0, 2.0]), lambda q, p, t: p ** 2 / 2 - np.cos(q - t), scalar=True
+        )
         vec_out = hs._create_function(0.5, np.array([1.0, 2.0]), lambda q, p, t: [p, -np.sin(q - t)], scalar=False)
         self.assertTrue(np.isscalar(scalar_out))
         self.assertEqual(vec_out.shape, (2,))
@@ -519,7 +534,10 @@ class TestExtendedSympAndHamSys(unittest.TestCase):
         sol = hs.integrate(
             np.array([1.5, 0.8]),
             np.linspace(0.0, 2.0, 11),
-            Parameters(step=0.2, extension=True, projection='symmetric', max_iter=2, tol=1e-10, check_energy=True, display=False),
+            Parameters(
+                step=0.2, extension=True, projection='symmetric', max_iter=2, tol=1e-10,
+                check_energy=True, display=False,
+            ),
         )
         self.assertEqual(sol.projection, 'symmetric')
         self.assertLess(sol.err, 1e-6)
@@ -637,7 +655,9 @@ class TestLyapunovAndSaveData(unittest.TestCase):
             self.assertIn('params', loaded)
             self.assertIn('results', loaded)
 
-            npz_path = hs.save_data(params=params, filename=str(Path(tmpdir) / 'test_out.npz'), energy=np.array([1.0, 2.0]))
+            npz_path = hs.save_data(
+                params=params, filename=str(Path(tmpdir) / 'test_out.npz'), energy=np.array([1.0, 2.0])
+            )
             self.assertEqual(npz_path.suffix, '.npz')
             with np.load(npz_path) as data:
                 self.assertIn('metadata__ndof', data)
@@ -859,7 +879,9 @@ class TestImplicitCustomCorrectorAndDiagnostics(unittest.TestCase):
 
         y0 = np.array([1.2, 0.7])
         t_eval = np.linspace(0.0, 4.0, 21)
-        sol_unproc = hs.integrate(y0, t_eval, Parameters(step=0.2, solver=custom_verlet, check_energy=True, display=False))
+        sol_unproc = hs.integrate(
+            y0, t_eval, Parameters(step=0.2, solver=custom_verlet, check_energy=True, display=False)
+        )
 
         proc, proc_inv = make_verlet_corrector(lambda p: p, lambda t, q: eps * np.sin(q))
         proc_verlet = SymplecticIntegrator('Verlet', 0.2, processor=proc, processor_inv=proc_inv)
@@ -869,17 +891,25 @@ class TestImplicitCustomCorrectorAndDiagnostics(unittest.TestCase):
 
         # Custom integrator serializes cleanly in save_data
         with tempfile.TemporaryDirectory() as tmpdir:
-            p = hs.save_data(params=Parameters(step=0.2, solver=custom_verlet, display=False), filename=str(Path(tmpdir) / 'c.npz'), err=sol_unproc.err)
+            p = hs.save_data(
+                params=Parameters(step=0.2, solver=custom_verlet, display=False),
+                filename=str(Path(tmpdir) / 'c.npz'),
+                err=sol_unproc.err,
+            )
             self.assertTrue(p.exists())
 
     def test_check_symplecticity_and_estimate_order(self):
         chi, chi_star = make_separable_chi(lambda p: p, lambda t, q: np.sin(q))
         integ = SymplecticIntegrator('BM4', 0.1)
-        symp_err = check_symplecticity(lambda h, t, y: integ._integrate_onestep(t, y, chi, chi_star)[1], 0.0, [1.2, 0.7], 0.1)
+        symp_err = check_symplecticity(
+            lambda h, t, y: integ._integrate_onestep(t, y, chi, chi_star)[1], 0.0, [1.2, 0.7], 0.1
+        )
         self.assertLess(symp_err, 1e-8)
 
         # Non-symplectic explicit Euler map fails symplecticity check
-        euler_err = check_symplecticity(lambda h, t, y: np.array([y[0] + h * y[1], y[1] - h * np.sin(y[0])]), 0.0, [1.2, 0.7], 0.1)
+        euler_err = check_symplecticity(
+            lambda h, t, y: np.array([y[0] + h * y[1], y[1] - h * np.sin(y[0])]), 0.0, [1.2, 0.7], 0.1
+        )
         self.assertGreater(euler_err, 1e-3)
 
         # Complex btype='psi' symplectic rotation exp(-i*h)*psi
@@ -1132,6 +1162,7 @@ class TestDisplaySpeedEnsembleAndPlotting(unittest.TestCase):
         with mock.patch('pyhamsys.plotting._import_pyplot', return_value=fake_plt):
             fig, ax = plot_phase_space(sol, mod=2 * np.pi)
             self.assertIs(fig, fake_fig)
+            self.assertIs(ax, fake_ax)
             self.assertTrue(fake_ax.plot.called)
 
             plot_energy_error(sol, hs, log=True)

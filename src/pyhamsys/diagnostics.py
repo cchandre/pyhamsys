@@ -27,7 +27,7 @@
 
 """Symplecticity and numerical convergence diagnostic helpers."""
 
-from typing import Callable, Sequence, Tuple
+from collections.abc import Callable, Sequence
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -115,7 +115,7 @@ def check_symplecticity(
 def estimate_order(
     error_fn: Callable[[float], float],
     steps: Sequence[float],
-) -> Tuple[NDArray[np.float64], float]:
+) -> tuple[NDArray[np.float64], float]:
     """
     Estimate empirical convergence order from a sequence of step sizes and
     an error evaluator `error_fn(step) -> float`.

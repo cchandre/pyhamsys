@@ -25,7 +25,6 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from typing import Optional, Union
 import warnings
 
 import numpy as xp
@@ -95,7 +94,7 @@ def compute_msd(sol, plot_data: bool = False, output_r2: bool = False):
     return diff_data, interp_data
 
 
-def antiderivative(vec: ArrayLike, N: Optional[int] = None, axis: int = -1) -> NDArray[xp.float64]:
+def antiderivative(vec: ArrayLike, N: int | None = None, axis: int = -1) -> NDArray[xp.float64]:
     vec_arr = xp.asarray(vec)
     n = vec_arr.shape[axis] if N is None else N
     if n != vec_arr.shape[axis]:
@@ -134,7 +133,11 @@ def cart2sph(state: ArrayLike, dim: int = 2) -> NDArray[xp.float64]:
         x, y, px, py = state_arr
         r, phi = xp.hypot(x, y), xp.arctan2(y, x)
         if xp.any(r == 0):
-            warnings.warn("cart2sph(dim=2) encountered coordinate singularity r == 0; p_r is set to NaN.", RuntimeWarning, stacklevel=2)
+            warnings.warn(
+                "cart2sph(dim=2) encountered coordinate singularity r == 0; p_r is set to NaN.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         with xp.errstate(divide='ignore', invalid='ignore'):
             p_r = xp.where(r != 0, (x * px + y * py) / r, xp.nan)
         p_phi = x * py - y * px
@@ -165,7 +168,11 @@ def sph2cart(state: ArrayLike, dim: int = 2) -> NDArray[xp.float64]:
         r, phi, p_r, p_phi = state_arr
         x, y = r * xp.cos(phi), r * xp.sin(phi)
         if xp.any(r == 0):
-            warnings.warn("sph2cart(dim=2) encountered coordinate singularity r == 0; momenta set to NaN.", RuntimeWarning, stacklevel=2)
+            warnings.warn(
+                "sph2cart(dim=2) encountered coordinate singularity r == 0; momenta set to NaN.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         with xp.errstate(divide='ignore', invalid='ignore'):
             px = xp.where(r != 0, p_r * xp.cos(phi) - p_phi * xp.sin(phi) / r, xp.nan)
             py = xp.where(r != 0, p_r * xp.sin(phi) + p_phi * xp.cos(phi) / r, xp.nan)
@@ -226,7 +233,9 @@ def rotating(state: ArrayLike, angle: float, type: str = 'cartesian', dim: int =
     return cart2sph(state_, dim=dim) if type == 'spherical' else state_
 
 
-def field_envelope(t: Union[float, ArrayLike], te_au: ArrayLike, envelope: str = 'sinus') -> Union[float, NDArray[xp.float64]]:
+def field_envelope(
+    t: float | ArrayLike, te_au: ArrayLike, envelope: str = 'sinus'
+) -> float | NDArray[xp.float64]:
     te_au_arr = xp.asarray(te_au, dtype=xp.float64)
     te = xp.cumsum(te_au_arr)
     t_arr = xp.asarray(t, dtype=xp.float64)

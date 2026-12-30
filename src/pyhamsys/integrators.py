@@ -25,9 +25,10 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from collections.abc import Callable, Sequence
 import math
 import re
-from typing import Callable, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -58,9 +59,9 @@ def chi_potential(
     t: float,
     x: NDArray,
     p: NDArray,
-    k: Optional[NDArray] = None,
-    dvdx: Optional[Callable] = None,
-    dvdt: Optional[Callable] = None,
+    k: NDArray | None = None,
+    dvdx: Callable | None = None,
+    dvdt: Callable | None = None,
 ):
     """
     Drift-then-kick symplectic substep exp(h X_V) exp(h X_{T+k}) for H = p^2/2 + V(t, x).
@@ -83,9 +84,9 @@ def chi_potential_star(
     t: float,
     x: NDArray,
     p: NDArray,
-    k: Optional[NDArray] = None,
-    dvdx: Optional[Callable] = None,
-    dvdt: Optional[Callable] = None,
+    k: NDArray | None = None,
+    dvdx: Callable | None = None,
+    dvdt: Callable | None = None,
 ):
     """
     Kick-then-drift adjoint substep exp(h X_{T+k}) exp(h X_V) for H = p^2/2 + V(t, x).
@@ -106,9 +107,9 @@ def chi_potential_star(
 def make_separable_chi(
     dT_dp: Callable,
     dV_dq: Callable,
-    dV_dt: Optional[Callable] = None,
+    dV_dt: Callable | None = None,
     order: str = 'drift-kick',
-) -> Tuple[Callable, Callable]:
+) -> tuple[Callable, Callable]:
     """
     Build a `(chi, chi_star)` pair with signature `(h, t, y) -> y` for separable
     Hamiltonians H(q, p, t) = T(p) + V(q, t).
@@ -166,7 +167,7 @@ def make_separable_chi(
 def make_verlet_corrector(
     dT_dp: Callable,
     dV_dq: Callable,
-) -> Tuple[Callable[[float, float, NDArray], NDArray], Callable[[float, float, NDArray], NDArray]]:
+) -> tuple[Callable[[float, float, NDArray], NDArray], Callable[[float, float, NDArray], NDArray]]:
     """
     Build a time-symmetric Wisdom-Holman symplectic corrector `(processor, processor_inv)`
     for drift-kick-drift Verlet on near-integrable separable Hamiltonians
@@ -245,9 +246,9 @@ class SymplecticIntegrator:
         self,
         name: str,
         step: float,
-        processor: Optional[Callable] = None,
-        processor_inv: Optional[Callable] = None,
-        _alpha_s: Optional[Sequence[float]] = None,
+        processor: Callable | None = None,
+        processor_inv: Callable | None = None,
+        _alpha_s: Sequence[float] | None = None,
     ) -> None:
         if (processor is None) != (processor_inv is None):
             raise ValueError("Both 'processor' and 'processor_inv' must be provided together.")
@@ -256,6 +257,7 @@ class SymplecticIntegrator:
         self.processor = processor
         self.processor_inv = processor_inv
 
+        alpha_s: Any
         if _alpha_s is not None:
             alpha_s = np.asarray(_alpha_s, dtype=np.float64)
             if alpha_s.ndim != 1 or len(alpha_s) == 0:
@@ -360,8 +362,8 @@ class SymplecticIntegrator:
         alpha_s: ArrayLike,
         step: float = 1.0,
         name: str = 'custom',
-        processor: Optional[Callable] = None,
-        processor_inv: Optional[Callable] = None,
+        processor: Callable | None = None,
+        processor_inv: Callable | None = None,
         validate_sum: bool = True,
     ) -> 'SymplecticIntegrator':
         """
@@ -500,8 +502,8 @@ class ImplicitSymplecticIntegrator:
         return J
 
     def _integrate_onestep(
-        self, t: float, y: NDArray, y_dot: Callable, jac: Optional[Callable] = None
-    ) -> Tuple[float, NDArray]:
+        self, t: float, y: NDArray, y_dot: Callable, jac: Callable | None = None
+    ) -> tuple[float, NDArray]:
         h = self.step
         s = self.nstages
         d = y.size
@@ -544,7 +546,7 @@ class ImplicitSymplecticIntegrator:
                     if np.linalg.norm(delta) <= self.tol * (1.0 + np.linalg.norm(K)):
                         converged = True
                         break
-            except Exception:
+            except (ValueError, np.linalg.LinAlgError, RuntimeError):
                 converged = False
 
         # 3) Final fallback to SciPy root solver
@@ -562,7 +564,8 @@ class ImplicitSymplecticIntegrator:
                     k_c = np.ascontiguousarray(k_r, dtype=np.float64).view(np.complex128)
                     return np.ascontiguousarray(_res(k_c), dtype=np.complex128).view(np.float64)
 
-                sol_r = root(_res_real, np.ascontiguousarray(K.ravel(), dtype=np.complex128).view(np.float64), tol=self.tol)
+                k_init = np.ascontiguousarray(K.ravel(), dtype=np.complex128).view(np.float64)
+                sol_r = root(_res_real, k_init, tol=self.tol)
                 if not sol_r.success:
                     raise RuntimeError(f"Implicit integrator {self.name} failed to converge at t={t}: {sol_r.message}")
                 K = np.ascontiguousarray(sol_r.x, dtype=np.float64).view(np.complex128).reshape((s, d))

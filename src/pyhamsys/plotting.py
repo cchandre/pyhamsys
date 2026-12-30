@@ -27,7 +27,7 @@
 
 """Optional matplotlib visualization helpers for Hamiltonian simulations."""
 
-from typing import Optional, Sequence
+from collections.abc import Sequence
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -46,8 +46,8 @@ def _import_pyplot():
 
 def plot_phase_space(
     sol,
-    dof: Optional[int] = None,
-    mod: Optional[float] = None,
+    dof: int | None = None,
+    mod: float | None = None,
     ax=None,
     show: bool = False,
     **kwargs,
@@ -178,7 +178,7 @@ def plot_wavefunction(
     sol,
     xgrid: ArrayLike,
     mode: str = 'heatmap',
-    snapshots: Optional[Sequence[int]] = None,
+    snapshots: Sequence[int] | None = None,
     ax=None,
     show: bool = False,
     **kwargs,

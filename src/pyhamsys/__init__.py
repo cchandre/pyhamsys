@@ -1,6 +1,3 @@
-__version__ = "1.0"
-__date__ = "2026-12-30"
-
 from .backend import get_array_module, to_numpy
 from .diagnostics import check_symplecticity, estimate_order
 from .hamsys import HamSys
@@ -43,6 +40,9 @@ from .utils import (
     rotating,
     sph2cart,
 )
+
+__version__ = "1.0"
+__date__ = "2026-12-30"
 
 __all__ = [
     "__date__",

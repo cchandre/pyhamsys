@@ -63,6 +63,9 @@ class TestExportsAndValidation(unittest.TestCase):
     def test_public_exports(self):
         self.assertEqual(pyhamsys.__version__, "1.0")
         self.assertEqual(pyhamsys.__date__, "2026-12-30")
+        self.assertIn('GL4', IMPLICIT_METHODS)
+        self.assertIs(pyhamsys.ImplicitSymplecticIntegrator, ImplicitSymplecticIntegrator)
+        self.assertIs(pyhamsys.solve_ivp_symp_implicit, solve_ivp_symp_implicit)
         for name in (
             'METHODS', 'IVP_METHODS', 'ALL_METHODS', 'HamSys', 'OdeSolution',
             'Parameters', 'SymplecticIntegrator', 'adjust_step', 'antiderivative',
@@ -328,8 +331,11 @@ class TestAdjustStepAndSymp(unittest.TestCase):
 
     def test_chi_potential_nonautonomous_fourth_order(self):
         # H(q, p, t) = p^2/2 - cos(q - t)
-        dvdx = lambda t, x: np.sin(x - t)
-        dvdt = lambda t, x: -np.sin(x - t)
+        def dvdx(t, x):
+            return np.sin(x - t)
+
+        def dvdt(t, x):
+            return -np.sin(x - t)
 
         def chi(h, t, y):
             _, x, p, k = chi_potential(h, t, y[0], y[1], y[2], dvdx=dvdx, dvdt=dvdt)

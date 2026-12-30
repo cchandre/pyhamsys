@@ -271,7 +271,9 @@ class HamSys:
                 dV_dt_fn = None
                 if self._time_dependent and check_energy:
                     dV_dt_raw = sp.lambdify((t, q_sym), sp.diff(h_expr, t), modules='numpy')
-                    dV_dt_fn = lambda t_val, q_val: float(xp.sum(xp.asarray(dV_dt_raw(t_val, q_val), dtype=xp.float64)))
+
+                    def dV_dt_fn(t_val, q_val):
+                        return float(xp.sum(xp.asarray(dV_dt_raw(t_val, q_val), dtype=xp.float64)))
                 self.set_separable_splitting(
                     lambda p_val: xp.broadcast_to(xp.asarray(dT_dp_fn(p_val), dtype=xp.float64), p_val.shape),
                     lambda t_val, q_val: xp.broadcast_to(xp.asarray(dV_dq_fn(t_val, q_val), dtype=xp.float64), q_val.shape),
@@ -332,7 +334,9 @@ class HamSys:
             dV_dt_fn = None
             if self._time_dependent and check_energy:
                 dV_dt_raw = sp.lambdify((t, *q), sp.diff(h_expr, t), modules='numpy')
-                dV_dt_fn = lambda t_val, q_val: xp.asarray(dV_dt_raw(t_val, *q_val)).item()
+
+                def dV_dt_fn(t_val, q_val):
+                    return xp.asarray(dV_dt_raw(t_val, *q_val)).item()
             self.set_separable_splitting(
                 lambda p_val: xp.asarray(dT_dp_raw(*p_val), dtype=xp.float64).ravel(),
                 lambda t_val, q_val: xp.asarray(dV_dq_raw(t_val, *q_val), dtype=xp.float64).ravel(),

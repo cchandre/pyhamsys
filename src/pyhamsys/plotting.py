@@ -27,7 +27,7 @@
 
 """Optional matplotlib visualization helpers for Hamiltonian simulations."""
 
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence
 
 import numpy as np
 from numpy.typing import ArrayLike

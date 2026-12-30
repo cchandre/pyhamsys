@@ -560,7 +560,7 @@ def solve_ivp_symp(
         t_out = np.array([t0, t0], dtype=np.float64)
         y0_host = to_numpy(y_).copy()
         y_last_host = y0_host.copy()
-        eval_indices = None
+        eval_indices = np.empty(0, dtype=np.intp)
         n_eval_pts = 0
 
     event_list = _normalize_events(events)
@@ -936,7 +936,7 @@ def solve_ivp_sympext(
     else:
         y0_ext_host = to_numpy(y_).copy()
         y_last_ext_host = y0_ext_host.copy()
-        eval_indices = None
+        eval_indices = np.empty(0, dtype=np.intp)
         n_eval_pts = 0
 
     _chi_ext_ = partial(_chi_ext, check=check_energy_)
@@ -1097,7 +1097,7 @@ def solve_ivp_symp_implicit(
     else:
         y0_host = y_.copy()
         y_last_host = y_.copy()
-        eval_indices = None
+        eval_indices = np.empty(0, dtype=np.intp)
         n_eval_pts = 0
 
     event_list = _normalize_events(events)

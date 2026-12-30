@@ -76,7 +76,8 @@ def compute_msd(sol, plot_data: bool = False, output_r2: bool = False):
     t_win, r2_win = t_lag[i_start:i_end], r2[i_start:i_end]
     res = linregress(t_win, r2_win)
     diff_data = [res.slope, res.intercept, res.rvalue ** 2]
-    func_fit = lambda t, a, b: (a * t) ** b
+    def func_fit(t, a, b):
+        return (a * t) ** b
     popt = curve_fit(func_fit, t_win, r2_win, bounds=((0, 0.25), (xp.inf, 3)))[0]
     r2_fit = func_fit(t_win, *popt)
     interp_data = [*popt, _r2_score(r2_win, r2_fit)]

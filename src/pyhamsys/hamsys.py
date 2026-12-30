@@ -36,10 +36,11 @@ import time
 from typing import Any, cast
 
 import numpy as xp
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 from scipy.integrate import solve_ivp
 from scipy.io import savemat
 
+from .accelerate import _import_jax, make_jax_symp_solver, make_jax_sympext_solver
 from .backend import to_numpy
 from .integrators import (
     ALL_METHODS,
@@ -54,8 +55,11 @@ from .integrators import (
 from .solvers import (
     OdeSolution,
     Parameters,
+    _build_explicit_integrator,
     _DisplayLogger,
+    _match_eval_indices,
     _ProgressBar,
+    adjust_step,
     clean_keywords,
     format_duration,
     solve_ivp_symp,
@@ -90,9 +94,24 @@ def _strip_k_from_y_events(y_events):
     return stripped
 
 
+def _ensemble_worker(payload: tuple) -> OdeSolution:
+    """Top-level picklable worker for `ProcessPoolExecutor` in `HamSys.integrate_ensemble`."""
+    hs_obj, z0_i, t_eval, sub_params, events, exact_t_eval, store_trajectory, kwargs = payload
+    return hs_obj.integrate(
+        z0_i,
+        t_eval,
+        sub_params,
+        events=events,
+        exact_t_eval=exact_t_eval,
+        store_trajectory=store_trajectory,
+        **kwargs,
+    )
+
+
 class HamSys:
     y_dot: Callable
     k_dot: Callable
+    yk_dot: Callable
     hamiltonian: Callable
     chi: Callable
     chi_star: Callable
@@ -123,13 +142,18 @@ class HamSys:
 
     def __repr__(self) -> str:
         ndof_val = self._ndof + 0.5 if self._time_dependent else self._ndof
-        hook_names = ('y_dot', 'k_dot', 'hamiltonian', 'chi', 'chi_star', 'y_dot_lyap', 'coupling')
+        hook_names = ('y_dot', 'k_dot', 'yk_dot', 'hamiltonian', 'chi', 'chi_star', 'y_dot_lyap', 'coupling')
         hooks = [h for h in hook_names if hasattr(self, h)]
         inv_s = f", invariants={list(self.invariants.keys())}" if self.invariants else ""
         return f"HamSys(ndof={ndof_val}, btype='{self.btype}', hooks={hooks}{inv_s})"
 
     def _split(self, y: xp.ndarray, n: int, check_energy: bool = False):
-        ys = xp.split(y[:-1] if check_energy else y, n)
+        base = y[:-1] if check_energy else y
+        if n == 2:
+            half = len(base) // 2
+            ys = [base[:half], base[half:]]
+        else:
+            ys = xp.split(base, n)
         if check_energy:
             ys.append(y[-1])
         return ys
@@ -137,16 +161,18 @@ class HamSys:
     def _create_function(
         self, t: float, y: xp.ndarray, eqn: Callable, scalar: bool = False
     ) -> float | xp.ndarray:
-        q, p = xp.split(y, 2)
+        half = len(y) // 2
+        q, p = y[:half], y[half:]
         res = eqn(*q, *p, t)
         if scalar:
             return xp.asarray(res).item()
-        return xp.asarray(res, dtype=xp.float64).flatten()
+        return xp.asarray(res, dtype=xp.float64).ravel()
 
     def _create_vectorized_function(
         self, t: float, y: xp.ndarray, eqn: Callable, sum_scalar: bool = False
     ) -> float | xp.ndarray:
-        q, p = xp.split(y, 2)
+        half = len(y) // 2
+        q, p = y[:half], y[half:]
         res = eqn(q, p, t)
         if sum_scalar:
             return float(xp.sum(xp.asarray(res, dtype=xp.float64)))
@@ -230,16 +256,28 @@ class HamSys:
                 dpsi_expr = -sp.I * sp.diff(h_expr, psic_sym)
                 if output:
                     print(f'y_dot : {dpsi_expr}')
-                func_h = sp.lambdify(args, h_expr, modules='numpy')
+                func_h = sp.lambdify(args, h_expr, modules='numpy', cse=True)
                 self.hamiltonian = partial(self._create_psi_vectorized_function, eqn=func_h, sum_scalar=True)
-                func_y = sp.lambdify(args, dpsi_expr, modules='numpy')
+                func_y = sp.lambdify(args, dpsi_expr, modules='numpy', cse=True)
                 self.y_dot = partial(self._create_psi_vectorized_function, eqn=func_y, sum_scalar=False)
                 if self._time_dependent and check_energy:
                     eqn_t = -sp.diff(h_expr, t)
                     if output and eqn_t != 0:
                         print(f'k_dot : {eqn_t}')
-                    func_t = sp.lambdify(args, eqn_t, modules='numpy')
+                    func_t = sp.lambdify(args, eqn_t, modules='numpy', cse=True)
                     self.k_dot = partial(self._create_psi_vectorized_function, eqn=func_t, sum_scalar=True)
+                    func_yk_psi_v = sp.lambdify(args, (dpsi_expr, eqn_t), modules='numpy', cse=True)
+
+                    def _yk_dot_psi_vec(t_val: float, y_val: xp.ndarray):
+                        psi_v = xp.asarray(y_val, dtype=xp.complex128)
+                        dpsi_v, dk_v = func_yk_psi_v(psi_v, xp.conj(psi_v), t_val)
+                        dy_out = xp.broadcast_to(xp.asarray(dpsi_v, dtype=xp.complex128), psi_v.shape).copy()
+                        dk_sum = xp.sum(xp.asarray(dk_v)).item()
+                        if isinstance(dk_sum, complex) and abs(dk_sum.imag) < 1e-14:
+                            dk_sum = float(dk_sum.real)
+                        return dy_out, dk_sum
+
+                    self.yk_dot = _yk_dot_psi_vec
                 return
 
             psi = sp.symbols(f'psi0:{self._ndof}')
@@ -249,16 +287,27 @@ class HamSys:
             eqn = sp.Matrix([-sp.I * sp.diff(h_expr, c) for c in psic])
             if output:
                 print(f'y_dot : {list(eqn)}')
-            func_h = sp.lambdify(args, h_expr, modules='numpy')
+            func_h = sp.lambdify(args, h_expr, modules='numpy', cse=True)
             self.hamiltonian = partial(self._create_psi_function, eqn=func_h, scalar=True)
-            func_y = sp.lambdify(args, eqn, modules='numpy')
+            func_y = sp.lambdify(args, eqn, modules='numpy', cse=True)
             self.y_dot = partial(self._create_psi_function, eqn=func_y, scalar=False)
             if self._time_dependent and check_energy:
                 eqn_t = -sp.diff(h_expr, t)
                 if output and eqn_t != 0:
                     print(f'k_dot : {eqn_t}')
-                func_t = sp.lambdify(args, eqn_t, modules='numpy')
+                func_t = sp.lambdify(args, eqn_t, modules='numpy', cse=True)
                 self.k_dot = partial(self._create_psi_function, eqn=func_t, scalar=True)
+                func_yk_psi = sp.lambdify(args, (eqn, eqn_t), modules='numpy', cse=True)
+
+                def _yk_dot_psi_std(t_val: float, y_val: xp.ndarray):
+                    psi_v = xp.asarray(y_val, dtype=xp.complex128)
+                    dy_v, dk_v = func_yk_psi(*psi_v, *xp.conj(psi_v), t_val)
+                    dk_item = xp.asarray(dk_v).item()
+                    if isinstance(dk_item, complex) and abs(dk_item.imag) < 1e-14:
+                        dk_item = float(dk_item.real)
+                    return xp.asarray(dy_v, dtype=xp.complex128).ravel(), dk_item
+
+                self.yk_dot = _yk_dot_psi_std
             return
 
         if vectorized:
@@ -269,22 +318,33 @@ class HamSys:
             dp_expr = -sp.diff(h_expr, q_sym)
             if output:
                 print(f'y_dot : [{dq_expr}, {dp_expr}]')
-            func_h = sp.lambdify(args, h_expr, modules='numpy')
+            func_h = sp.lambdify(args, h_expr, modules='numpy', cse=True)
             self.hamiltonian = partial(self._create_vectorized_function, eqn=func_h, sum_scalar=True)
-            func_y = sp.lambdify(args, (dq_expr, dp_expr), modules='numpy')
+            func_y = sp.lambdify(args, (dq_expr, dp_expr), modules='numpy', cse=True)
             self.y_dot = partial(self._create_vectorized_function, eqn=func_y, sum_scalar=False)
             eqn_t = -sp.diff(h_expr, t)
             if self._time_dependent and check_energy:
                 if output and eqn_t != 0:
                     print(f'k_dot : {eqn_t}')
-                func_t = sp.lambdify(args, eqn_t, modules='numpy')
+                func_t = sp.lambdify(args, eqn_t, modules='numpy', cse=True)
                 self.k_dot = partial(self._create_vectorized_function, eqn=func_t, sum_scalar=True)
+                func_yk_vec = sp.lambdify(args, (dq_expr, dp_expr, eqn_t), modules='numpy', cse=True)
+
+                def _yk_dot_pq_vec(t_val: float, y_val: xp.ndarray):
+                    half = len(y_val) // 2
+                    q_v, p_v = y_val[:half], y_val[half:]
+                    dq_v, dp_v, dk_v = func_yk_vec(q_v, p_v, t_val)
+                    dq_arr = xp.broadcast_to(xp.asarray(dq_v, dtype=xp.float64), q_v.shape)
+                    dp_arr = xp.broadcast_to(xp.asarray(dp_v, dtype=xp.float64), p_v.shape)
+                    return xp.concatenate((dq_arr, dp_arr)), float(xp.sum(xp.asarray(dk_v, dtype=xp.float64)))
+
+                self.yk_dot = _yk_dot_pq_vec
             if sp.simplify(sp.diff(h_expr, q_sym, p_sym)) == 0 and sp.diff(dq_expr, t) == 0:
-                dT_dp_fn = sp.lambdify((p_sym,), dq_expr, modules='numpy')
-                dV_dq_fn = sp.lambdify((t, q_sym), sp.diff(h_expr, q_sym), modules='numpy')
+                dT_dp_fn = sp.lambdify((p_sym,), dq_expr, modules='numpy', cse=True)
+                dV_dq_fn = sp.lambdify((t, q_sym), sp.diff(h_expr, q_sym), modules='numpy', cse=True)
                 dV_dt_fn: Callable | None = None
                 if self._time_dependent and check_energy:
-                    dV_dt_raw = sp.lambdify((t, q_sym), sp.diff(h_expr, t), modules='numpy')
+                    dV_dt_raw = sp.lambdify((t, q_sym), sp.diff(h_expr, t), modules='numpy', cse=True)
 
                     def _dV_dt_vec(t_val, q_val):
                         return float(xp.sum(xp.asarray(dV_dt_raw(t_val, q_val), dtype=xp.float64)))
@@ -330,16 +390,24 @@ class HamSys:
         eqn = sp.Matrix([*grad_p, *[-item for item in grad_q]])
         if output:
             print(f'y_dot : {list(eqn)}')
-        func_h = sp.lambdify(args, h_expr, modules='numpy')
+        func_h = sp.lambdify(args, h_expr, modules='numpy', cse=True)
         self.hamiltonian = partial(self._create_function, eqn=func_h, scalar=True)
-        func_y = sp.lambdify(args, eqn, modules='numpy')
+        func_y = sp.lambdify(args, eqn, modules='numpy', cse=True)
         self.y_dot = partial(self._create_function, eqn=func_y, scalar=False)
         if self._time_dependent and check_energy:
             eqn_t = -sp.diff(h_expr, t)
             if output and eqn_t != 0:
                 print(f'k_dot : {eqn_t}')
-            func_t = sp.lambdify(args, eqn_t, modules='numpy')
+            func_t = sp.lambdify(args, eqn_t, modules='numpy', cse=True)
             self.k_dot = partial(self._create_function, eqn=func_t, scalar=True)
+            func_yk_std = sp.lambdify(args, (eqn, eqn_t), modules='numpy', cse=True)
+
+            def _yk_dot_pq_std(t_val: float, y_val: xp.ndarray):
+                half = len(y_val) // 2
+                dy_v, dk_v = func_yk_std(*y_val[:half], *y_val[half:], t_val)
+                return xp.asarray(dy_v, dtype=xp.float64).ravel(), xp.asarray(dk_v).item()
+
+            self.yk_dot = _yk_dot_pq_std
 
         is_separable = all(
             sp.simplify(sp.diff(grad_p[i], q[j])) == 0
@@ -347,11 +415,11 @@ class HamSys:
             for j in range(self._ndof)
         ) and all(sp.diff(grad_p[i], t) == 0 for i in range(self._ndof))
         if is_separable:
-            dT_dp_raw = sp.lambdify(p, list(grad_p), modules='numpy')
-            dV_dq_raw = sp.lambdify((t, *q), list(grad_q), modules='numpy')
+            dT_dp_raw = sp.lambdify(p, list(grad_p), modules='numpy', cse=True)
+            dV_dq_raw = sp.lambdify((t, *q), list(grad_q), modules='numpy', cse=True)
             dV_dt_fn_std: Callable | None = None
             if self._time_dependent and check_energy:
-                dV_dt_raw = sp.lambdify((t, *q), sp.diff(h_expr, t), modules='numpy')
+                dV_dt_raw = sp.lambdify((t, *q), sp.diff(h_expr, t), modules='numpy', cse=True)
 
                 def _dV_dt_std(t_val, q_val):
                     return xp.asarray(dV_dt_raw(t_val, *q_val)).item()
@@ -367,12 +435,12 @@ class HamSys:
             state_syms = (*q, *p)
             d = 2 * self._ndof
             jac_expr = eqn.jacobian(state_syms)
-            jac_fn = sp.lambdify(args, jac_expr, modules='numpy')
+            jac_fn = sp.lambdify(args, jac_expr, modules='numpy', cse=True)
 
             def _y_dot_lyap_coupled(t_val: float, z: xp.ndarray) -> xp.ndarray:
                 y_part = z[:d]
                 Q = z[d:].reshape((d, d))
-                q_v, p_v = xp.split(y_part, 2)
+                q_v, p_v = y_part[:self._ndof], y_part[self._ndof:]
                 J = xp.asarray(jac_fn(*q_v, *p_v, t_val), dtype=xp.float64).reshape((d, d))
                 dy = self.y_dot(t_val, y_part)
                 return xp.concatenate((dy, (J @ Q).ravel()))
@@ -398,7 +466,11 @@ class HamSys:
         return errs
 
     def _y_dot_ext(self, t: float, z: xp.ndarray) -> xp.ndarray:
-        return xp.concatenate((self.y_dot(t, z[:-1]), self.k_dot(t, z[:-1])), axis=None)
+        y_phys = z[:-1]
+        if hasattr(self, 'yk_dot') and callable(self.yk_dot):
+            dy, dk = self.yk_dot(t, y_phys)
+            return xp.concatenate((dy, dk), axis=None)
+        return xp.concatenate((self.y_dot(t, y_phys), self.k_dot(t, y_phys)), axis=None)
 
     def integrate(
         self,
@@ -443,17 +515,25 @@ class HamSys:
                 raise ValueError("In order to use a symplectic integrator, 'chi' and 'chi_star' must be provided.")
         if params.check_energy and not hasattr(self, 'hamiltonian'):
             raise ValueError("In order to check energy, the attribute 'hamiltonian' must be provided.")
-        if (is_ivp or is_implicit) and check_energy_ and not hasattr(self, 'k_dot'):
-            raise ValueError("In order to check energy for a time-dependent system, 'k_dot' must be provided.")
+        if (is_ivp or is_implicit) and check_energy_ and not (hasattr(self, 'k_dot') or hasattr(self, 'yk_dot')):
+            raise ValueError(
+                "In order to check energy for a time-dependent system, 'k_dot' or 'yk_dot' must be provided."
+            )
 
         if is_ivp and command is not None:
             params.logger.warning(
                 "'command' callback is only supported for symplectic solvers and is ignored for IVP solvers."
             )
+        if (is_ivp or is_implicit) and params.backend != 'numpy':
+            params.logger.warning(
+                f"backend='{params.backend}' is only supported for explicit and extended symplectic solvers; "
+                f"using 'numpy' for '{solver}'."
+            )
 
         # Preserve Array API / GPU array types for explicit solvers; use NumPy for SciPy IVP / implicit
         z0_host = to_numpy(z0)
         t_eval_arr = xp.asarray(t_eval, dtype=xp.float64)
+        compiled_stream = (params.backend in ('numba', 'jax')) and (not store_trajectory) and is_explicit_symp
 
         # Online observer for streaming mode (store_trajectory=False)
         online_e0: list[float | None] = [None]
@@ -462,7 +542,7 @@ class HamSys:
         online_inv_err: dict[str, float] = {name: 0.0 for name in inv_map}
 
         def _make_observer(has_k_in_state: bool = False):
-            if store_trajectory or (not params.check_energy and not inv_map):
+            if store_trajectory or compiled_stream or (not params.check_energy and not inv_map):
                 return None
 
             def _obs(t_val: float, y_state, k_val: float | None = None):
@@ -595,9 +675,11 @@ class HamSys:
                     sol.invariants_err = self._compute_invariants_err(sol, inv_map)
             else:
                 if params.check_energy:
-                    sol.err = online_max_err[0]
+                    sol.err = self._compute_energy(sol) if compiled_stream else online_max_err[0]
                 if inv_map:
-                    sol.invariants_err = online_inv_err
+                    sol.invariants_err = (
+                        self._compute_invariants_err(sol, inv_map) if compiled_stream else online_inv_err
+                    )
         else:
             symp_z0 = z0
             auto_appended_k = False
@@ -651,9 +733,14 @@ class HamSys:
                 if has_k_state:
                     sol.y, sol.k = sol.y[:-1, :], sol.y[-1, :]
                 if params.check_energy:
-                    sol.err = online_max_err[0] if (not self._time_dependent or has_k_state) else None
+                    if not self._time_dependent or has_k_state:
+                        sol.err = self._compute_energy(sol) if compiled_stream else online_max_err[0]
+                    else:
+                        sol.err = None
                 if inv_map:
-                    sol.invariants_err = online_inv_err
+                    sol.invariants_err = (
+                        self._compute_invariants_err(sol, inv_map) if compiled_stream else online_inv_err
+                    )
 
         sol.solver = str(solver)
         sol.cpu_time = time.process_time() - start_cpu
@@ -677,13 +764,16 @@ class HamSys:
         params: Parameters,
         max_workers: int | None = None,
         executor: str = 'thread',
+        chunksize: int = 1,
         events: Callable | Sequence[Callable] | None = None,
         exact_t_eval: bool = False,
         store_trajectory: bool = True,
         **kwargs,
     ) -> list[OdeSolution]:
         """
-        Integrate an ensemble of initial conditions `z0_list` sequentially or in parallel.
+        Integrate an ensemble of initial conditions `z0_list` sequentially, in parallel
+        across threads/processes, or as a fused `jax.vmap` GPU/CPU batch when
+        `params.backend == 'jax'`.
 
         Args:
             z0_list : sequence of array_like or 2-D array of shape (n_traj, state_dim)
@@ -693,10 +783,16 @@ class HamSys:
             params : Parameters
                 Integration parameters. Per-trajectory logging/progress is suppressed
                 automatically; set `params.progress=True` to track ensemble progress.
+                When `params.backend == 'jax'` and an explicit or extended symplectic
+                solver is used (without `events` or `exact_t_eval`), all trajectories
+                are compiled and executed simultaneously with `jax.jit(jax.vmap(...))`.
             max_workers : int, optional
                 Number of parallel workers. `1` runs sequentially; `None` uses executor default.
             executor : {'thread', 'process'}, optional
                 Concurrency backend when `max_workers != 1`. Default is `'thread'`.
+                For `'process'`, callbacks on `HamSys` must be top-level picklable functions.
+            chunksize : int, optional
+                Batch size per worker task when `executor='process'`. Default is `1`.
 
         Returns:
             list of OdeSolution
@@ -704,34 +800,168 @@ class HamSys:
         """
         if executor not in ('thread', 'process'):
             raise ValueError("executor must be 'thread' or 'process'.")
+        if chunksize < 1:
+            raise ValueError("chunksize must be a positive integer.")
         ic_list = [xp.asarray(z0) for z0 in z0_list]
         sub_params = replace(params, display=False, progress=False)
+        inv_map = _normalize_invariants(getattr(self, 'invariants', None))
 
-        def _run_one(z0_i):
-            return self.integrate(
-                z0_i,
-                t_eval,
-                sub_params,
-                events=events,
-                exact_t_eval=exact_t_eval,
-                store_trajectory=store_trajectory,
-                **kwargs,
+        start_wall = time.perf_counter()
+
+        # Fused jax.vmap batch execution when backend='jax'
+        solver = params.solver
+        is_explicit_symp = isinstance(solver, SymplecticIntegrator) or (
+            isinstance(solver, str) and (solver in METHODS or is_yoshida_format(solver))
+        )
+        if (
+            params.backend == 'jax'
+            and is_explicit_symp
+            and events is None
+            and not exact_t_eval
+            and len(ic_list) >= 1
+        ):
+            jax_mod, jnp_mod, _ = _import_jax()
+            t_eval_arr = xp.asarray(t_eval, dtype=xp.float64)
+            t_span = (float(t_eval_arr[0]), float(t_eval_arr[-1]))
+            nstep, step_ = adjust_step(t_span, params.step, t_eval_arr)
+            integrator = _build_explicit_integrator(params.solver, step_)
+            times = xp.linspace(t_span[0], t_span[1], nstep + 1, dtype=xp.float64)
+            eval_indices: NDArray[xp.intp] = (
+                _match_eval_indices(times, t_eval_arr) if store_trajectory else xp.empty(0, dtype=xp.intp)
             )
+            check_energy_ = bool(params.check_energy and self._time_dependent)
+
+            if params.extension:
+                m = int(ic_list[0].size)
+                two_m = 2 * m
+                dtype_np = xp.complex128 if self._complex else xp.float64
+                default_proj = None if params.omega is not None else 'midpoint'
+                projection = params.projection if params.projection is not None else default_proj
+                y_ext_batch = []
+                for z0_i in ic_list:
+                    ye = xp.tile(z0_i.ravel(), 2).astype(dtype_np)
+                    if check_energy_:
+                        ye = xp.concatenate((ye, xp.zeros((1,), dtype=dtype_np)))
+                    y_ext_batch.append(ye)
+                batch_ext_j = jnp_mod.asarray(xp.stack(y_ext_batch, axis=0))
+                single_ext = make_jax_sympext_solver(
+                    integrator=integrator,
+                    hs=self,
+                    m=m,
+                    eval_indices=eval_indices,
+                    nstep=nstep,
+                    check_energy=check_energy_,
+                    omega=params.omega,
+                    diss=params.diss,
+                    projection=projection,
+                    tol=params.tol,
+                    max_iter=params.max_iter,
+                    store_trajectory=store_trajectory,
+                )
+                vmap_ext = jax_mod.jit(jax_mod.vmap(single_ext, in_axes=(None, 0)))
+                ts_b, ys_ext_b, dists_b = vmap_ext(t_span[0], batch_ext_j)
+                ts_h = to_numpy(ts_b)
+                ys_ext_h = to_numpy(ys_ext_b)
+                dists_h = to_numpy(dists_b)
+                results_jax: list[OdeSolution] = []
+                for idx in range(len(ic_list)):
+                    ye_i = ys_ext_h[idx]
+                    y_phys_i = 0.5 * (ye_i[:m, :] + ye_i[m:two_m, :])
+                    sol_i = OdeSolution(t=xp.asarray(ts_h[idx], dtype=xp.float64), y=y_phys_i, step=step_)
+                    sol_i.solver = str(solver)
+                    sol_i.proj_dist = float(dists_h[idx])
+                    sol_i.projection = 'none' if projection is None else projection
+                    if check_energy_:
+                        sol_i.k = 0.5 * ye_i[-1, :]
+                    if params.check_energy:
+                        sol_i.err = self._compute_energy(sol_i)
+                    if inv_map:
+                        sol_i.invariants_err = self._compute_invariants_err(sol_i, inv_map)
+                    results_jax.append(sol_i)
+                params.logger.info(
+                    f"Ensemble ({len(ic_list)} trajectories, jax.vmap) finished in "
+                    f"{format_duration(time.perf_counter() - start_wall)}"
+                )
+                return results_jax
+
+            if integrator.processor is None and integrator.processor_inv is None:
+                expected_base = self._ndof if self._complex else 2 * self._ndof
+                auto_k = bool(check_energy_ and self._separable_tracks_k and len(ic_list[0]) == expected_base)
+                has_k_state = auto_k or (self._time_dependent and len(ic_list[0]) == expected_base + 1)
+                batch_list = []
+                for z0_i in ic_list:
+                    dt_i = xp.result_type(z0_i, xp.float64)
+                    arr_i = z0_i.astype(dt_i)
+                    if auto_k:
+                        arr_i = xp.concatenate([arr_i, xp.zeros(1, dtype=dt_i)])
+                    batch_list.append(arr_i)
+                batch_symp_j = jnp_mod.asarray(xp.stack(batch_list, axis=0))
+                single_symp = make_jax_symp_solver(
+                    integrator, self.chi, self.chi_star, eval_indices, nstep, store_trajectory=store_trajectory
+                )
+                vmap_symp = jax_mod.jit(jax_mod.vmap(single_symp, in_axes=(None, 0)))
+                ts_b, ys_b = vmap_symp(t_span[0], batch_symp_j)
+                ts_h = to_numpy(ts_b)
+                ys_h = to_numpy(ys_b)
+                results_jax_s: list[OdeSolution] = []
+                for idx in range(len(ic_list)):
+                    sol_i = OdeSolution(t=xp.asarray(ts_h[idx], dtype=xp.float64), y=ys_h[idx], step=step_)
+                    sol_i.solver = str(solver)
+                    if has_k_state:
+                        sol_i.y, sol_i.k = sol_i.y[:-1, :], sol_i.y[-1, :]
+                    if params.check_energy and (not self._time_dependent or has_k_state):
+                        sol_i.err = self._compute_energy(sol_i)
+                    if inv_map:
+                        sol_i.invariants_err = self._compute_invariants_err(sol_i, inv_map)
+                    results_jax_s.append(sol_i)
+                params.logger.info(
+                    f"Ensemble ({len(ic_list)} trajectories, jax.vmap) finished in "
+                    f"{format_duration(time.perf_counter() - start_wall)}"
+                )
+                return results_jax_s
 
         pbar = _ProgressBar(len(ic_list), enabled=params.progress, desc="Ensemble")
-        start_wall = time.perf_counter()
         results: list[OdeSolution] = []
         try:
             if max_workers == 1 or len(ic_list) <= 1:
                 for idx, z0_i in enumerate(ic_list):
-                    results.append(_run_one(z0_i))
+                    results.append(
+                        self.integrate(
+                            z0_i,
+                            t_eval,
+                            sub_params,
+                            events=events,
+                            exact_t_eval=exact_t_eval,
+                            store_trajectory=store_trajectory,
+                            **kwargs,
+                        )
+                    )
                     pbar.update(idx + 1)
-            else:
-                pool_cls = ThreadPoolExecutor if executor == 'thread' else ProcessPoolExecutor
-                with pool_cls(max_workers=max_workers) as pool:
+            elif executor == 'thread':
+                def _run_one(z0_i):
+                    return self.integrate(
+                        z0_i,
+                        t_eval,
+                        sub_params,
+                        events=events,
+                        exact_t_eval=exact_t_eval,
+                        store_trajectory=store_trajectory,
+                        **kwargs,
+                    )
+
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
                     futures = [pool.submit(_run_one, z0_i) for z0_i in ic_list]
                     for idx, fut in enumerate(futures):
                         results.append(fut.result())
+                        pbar.update(idx + 1)
+            else:
+                payloads = [
+                    (self, z0_i, t_eval, sub_params, events, exact_t_eval, store_trajectory, kwargs)
+                    for z0_i in ic_list
+                ]
+                with ProcessPoolExecutor(max_workers=max_workers) as pool:
+                    for idx, res in enumerate(pool.map(_ensemble_worker, payloads, chunksize=chunksize)):
+                        results.append(res)
                         pbar.update(idx + 1)
         finally:
             pbar.close()

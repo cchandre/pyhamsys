@@ -247,4 +247,32 @@ hs.save_data(params=params, filename="run_results.mat", t=sol.t, y=sol.y, err=so
 
 ### Array API / GPU Backends (`NumPy`, `CuPy`, `JAX`)
 
-Explicit solvers (`solve_ivp_symp` and `solve_ivp_sympext`) automatically detect the array module of `y0` via `get_array_module(y0)` and switch to functional out-of-place updates for immutable arrays (such as JAX arrays). Pass `y0` as a CuPy or JAX array with matching `y_dot`/`chi`/`chi_star` callables to run on GPU/JIT without modifying solver calls.
+Explicit solvers (`solve_ivp_symp` and `solve_ivp_sympext`) support optional compiled, multi-core, and GPU execution via `Parameters(backend=...)` and `HamSys.integrate_ensemble(...)`:
+
+```python
+from pyhamsys import HamSys, Parameters, available_backends
+
+print(available_backends())
+# {'numpy': True, 'numba': ..., 'jax': ..., 'cupy': ...}
+
+# 1. Numba @njit compiled inner loop (50-200x faster for long low-DOF runs)
+params_nb = Parameters(step=0.05, solver='BM4', backend='numba', display=False)
+sol_nb = hs.integrate(y0, t_eval, params_nb)
+
+# 2. JAX jit + lax.scan (and fused jax.vmap across ensembles on CPU/GPU/TPU)
+params_jax = Parameters(step=0.05, solver='BM4', backend='jax', display=False)
+sol_jax = hs.integrate(y0, t_eval, params_jax)
+sols_vmap = hs.integrate_ensemble(ics, t_eval, params_jax)
+
+# 3. CuPy GPU execution (moves y0 to GPU automatically)
+params_gpu = Parameters(step=0.05, solver='BM4', backend='cupy', display=False)
+sol_gpu = hs.integrate(y0, t_eval, params_gpu)
+
+# 4. Multi-core CPU process pool (use top-level picklable callbacks)
+sols_mp = hs.integrate_ensemble(
+    ics, t_eval, Parameters(step=0.05, solver='BM4', display=False),
+    executor='process', max_workers=4, chunksize=4,
+)
+```
+
+For fine-grained control, you can also compile standalone steppers and scanners directly with `make_numba_separable_stepper`, `make_numba_sympext_stepper`, `make_jax_symp_solver`, and `make_jax_sympext_solver`. For non-autonomous systems with `check_energy=True`, supplying an optional combined `yk_dot(t, y) -> (dy, dk)` avoids recomputing shared expressions between `y_dot` and `k_dot`.

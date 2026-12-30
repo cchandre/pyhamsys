@@ -40,6 +40,16 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.integrate import solve_ivp
 from scipy.optimize import OptimizeResult, brentq, root
 
+from .accelerate import (
+    BACKENDS,
+    _import_cupy,
+    _import_jax,
+    _import_numba,
+    make_jax_symp_solver,
+    make_jax_sympext_solver,
+    run_numba_symp,
+    run_numba_sympext,
+)
 from .backend import get_array_module, is_immutable_array, to_numpy
 from .integrators import ImplicitSymplecticIntegrator, SymplecticIntegrator
 
@@ -273,7 +283,7 @@ class _EventTracker:
                 self.vec_len.append(1)
                 self.t_events.append([])
                 self.y_events.append([])
-                self.g_prev.append(val0.reshape(1))
+                self.g_prev.append(val0.reshape(1).copy())
             elif val0.ndim == 1:
                 k_len = int(val0.shape[0])
                 self.is_vector.append(True)
@@ -306,7 +316,7 @@ class _EventTracker:
         g_curr: list[NDArray[np.float64]] = []
         for idx, ev in enumerate(self.event_list):
             val = np.asarray(ev(t_next, y_next_host), dtype=np.float64)
-            g_curr.append(val.reshape(1) if not self.is_vector[idx] else val)
+            g_curr.append(val.reshape(1).copy() if not self.is_vector[idx] else val.copy())
 
         # Collect all candidate crossings across all events and components
         candidates: list[tuple[float, int, int, float, NDArray]] = []
@@ -459,6 +469,12 @@ class Parameters:
             Dissipation parameter for extended phase space symplectic solvers. Default is None.
         progress : bool, optional
             If True, display an inline progress bar during integration. Default is False.
+        backend : {'numpy', 'numba', 'jax', 'cupy'}, optional
+            Execution backend for explicit and extended symplectic solvers.
+            - `'numpy'` (default): pure NumPy / SciPy (or auto-detects CuPy/JAX from `y0`).
+            - `'numba'`: compiles the time loop with `@numba.njit` (requires `numba`).
+            - `'jax'`: compiles the time loop with `jax.jit` + `jax.lax.scan` (requires `jax`).
+            - `'cupy'`: transfers state vectors to GPU via `cupy` (requires `cupy`).
     """
     step: float = np.inf
     solver: str | SymplecticIntegrator | ImplicitSymplecticIntegrator = 'BM4'
@@ -471,10 +487,13 @@ class Parameters:
     omega: float | None = None
     diss: float | None = None
     progress: bool = False
+    backend: str = 'numpy'
     if TYPE_CHECKING:
         logger: _DisplayLogger = field(init=False)
 
     def __post_init__(self):
+        if self.backend not in BACKENDS:
+            raise ValueError(f"Unsupported backend '{self.backend}'. Expected one of {BACKENDS}.")
         self.logger = _DisplayLogger(self.display)
 
 
@@ -542,16 +561,77 @@ def solve_ivp_symp(
     nstep, step_ = adjust_step(t_span, params.step, t_eval_arr)
     integrator = _build_explicit_integrator(params.solver, step_)
 
+    backend = params.backend
+    jnp_mod: Any = None
+    if backend == 'cupy':
+        cp = _import_cupy()
+        y0 = cp.asarray(y0)
+    elif backend == 'numba':
+        _import_numba()
+    elif backend == 'jax':
+        jax_mod, jnp_mod, _ = _import_jax()
+        cfg = getattr(jax_mod, 'config', None)
+        if cfg is not None and getattr(cfg, 'jax_enable_x64', True) is False:
+            params.logger.warning(
+                "JAX float64 mode is disabled (`jax_enable_x64=False`). "
+                "Enable `jax.config.update('jax_enable_x64', True)` for full symplectic precision."
+            )
+
     xp = get_array_module(y0)
+    immutable = is_immutable_array(y0)
     y0_arr = xp.asarray(y0)
     dtype = xp.result_type(y0_arr, xp.float64)
     y_ = y0_arr.astype(dtype)
-    if not is_immutable_array(y_):
+    if not immutable:
         y_ = y_.copy()
+
+    sep_spec = getattr(chi, '_separable_spec', None)
+    use_merged_sep = sep_spec is not None and getattr(chi_star, '_separable_partner', None) is chi
 
     proc = integrator.processor
     proc_inv = integrator.processor_inv
     has_proc = proc is not None and proc_inv is not None
+
+    times = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
+    t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
+    eval_indices: NDArray[np.intp] = (
+        _match_eval_indices(times, t_eval_pts) if store_trajectory else np.empty(0, dtype=np.intp)
+    )
+
+    # Optional compiled backends: Numba @njit or JAX jit+lax.scan
+    if backend in ('numba', 'jax'):
+        can_compile = (
+            events is None and command is None and not exact_t_eval and not has_proc and _step_observer is None
+        )
+        if can_compile:
+            y0_host_arr = to_numpy(y_)
+            if backend == 'numba':
+                t_nb, y_nb = run_numba_symp(
+                    integrator, chi, chi_star, t0, y0_host_arr, nstep, eval_indices, store_trajectory
+                )
+                return OdeSolution(t=t_nb, y=y_nb, step=step_)
+            assert jnp_mod is not None
+            jax_solver = make_jax_symp_solver(
+                integrator, chi, chi_star, eval_indices, nstep, store_trajectory=store_trajectory
+            )
+            t_j, y_j = jax_solver(t0, jnp_mod.asarray(y0_host_arr))
+            return OdeSolution(t=np.asarray(to_numpy(t_j), dtype=np.float64), y=to_numpy(y_j), step=step_)
+        params.logger.warning(
+            f"backend='{backend}' cannot compile loops with events, command, exact_t_eval, "
+            f"or processors; falling back to Python step loop."
+        )
+        if backend == 'jax':
+            assert jnp_mod is not None
+            y_ = jnp_mod.asarray(to_numpy(y_))
+            xp = jnp_mod
+            immutable = True
+
+    def _step_kernel(integ: SymplecticIntegrator, t_s: float, y_s):
+        if use_merged_sep and sep_spec is not None:
+            dT_dp, dV_dq, dV_dt, sep_order = sep_spec
+            return integ._integrate_separable_onestep(t_s, y_s, dT_dp, dV_dq, dV_dt, sep_order, xp, immutable)[1]
+        return integ._integrate_onestep(t_s, y_s, chi, chi_star)[1]
+
     if proc is not None and proc_inv is not None:
         y_kernel = proc(step_, t0, y_)
     else:
@@ -560,21 +640,16 @@ def solve_ivp_symp(
     def _to_physical(t_val: float, y_k):
         return proc_inv(step_, t_val, y_k) if proc_inv is not None else y_k
 
-    times = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
-    t_eval_pts: NDArray[np.float64] = times.copy() if t_eval_arr is None else t_eval_arr
-
     t_out: NDArray[np.float64]
     if store_trajectory:
         t_out = np.empty(len(t_eval_pts), dtype=np.float64)
         y_out = np.empty(y_.shape + t_out.shape, dtype=to_numpy(y_).dtype)
         y_out[:] = np.nan
-        eval_indices = _match_eval_indices(times, t_eval_pts)
         n_eval_pts = len(t_eval_pts)
     else:
         t_out = np.array([t0, t0], dtype=np.float64)
         y0_host = to_numpy(y_).copy()
         y_last_host = y0_host.copy()
-        eval_indices = np.empty(0, dtype=np.intp)
         n_eval_pts = 0
 
     event_list = _normalize_events(events)
@@ -584,13 +659,11 @@ def solve_ivp_symp(
         tracker = _EventTracker(event_list, t0, y0_phys, y_.shape, y0_phys.dtype)
 
         def _substep_symp(dt_sub: float, t_start: float, y_k_start):
-            y_copy = y_k_start if is_immutable_array(y_k_start) else y_k_start.copy()
+            y_copy = y_k_start if immutable else y_k_start.copy()
             if has_proc and proc_inv is not None:
                 y_phys_start = proc_inv(step_, t_start, y_copy)
-                sub_integ = integrator.with_step(dt_sub)
-                return sub_integ._integrate_onestep(t_start, y_phys_start, chi, chi_star)[1]
-            sub_integ = integrator.with_step(dt_sub)
-            return sub_integ._integrate_onestep(t_start, y_copy, chi, chi_star)[1]
+                return _step_kernel(integrator.with_step(dt_sub), t_start, y_phys_start)
+            return _step_kernel(integrator.with_step(dt_sub), t_start, y_copy)
 
     count = 0
     terminated = False
@@ -611,9 +684,11 @@ def solve_ivp_symp(
                     t_target = float(t_eval_pts[count])
                     dt_delta = t_target - t_val
                     if exact_t_eval and abs(dt_delta) > 1e-14:
-                        y_exact = integrator.with_step(dt_delta)._integrate_onestep(
-                            t_val, y_phys if is_immutable_array(y_phys) else y_phys.copy(), chi, chi_star
-                        )[1]
+                        y_exact = _step_kernel(
+                            integrator.with_step(dt_delta),
+                            t_val,
+                            y_phys if immutable else y_phys.copy(),
+                        )
                         t_out[count] = t_target
                         y_out[..., count] = to_numpy(y_exact)
                     else:
@@ -629,8 +704,8 @@ def solve_ivp_symp(
                 command(t_val, y_phys)
 
             if step_idx < nstep:
-                y_k_prev = y_kernel if (tracker is None or is_immutable_array(y_kernel)) else y_kernel.copy()
-                y_kernel = integrator._integrate_onestep(t_val, y_kernel, chi, chi_star)[1]
+                y_k_prev = y_kernel if (tracker is None or immutable) else y_kernel.copy()
+                y_kernel = _step_kernel(integrator, t_val, y_kernel)
                 pbar.update(step_idx + 1)
                 if tracker is not None:
                     t_next = float(times[step_idx + 1])
@@ -697,12 +772,28 @@ def solve_ivp_sympext(
 
     if not hasattr(hs, 'y_dot'):
         raise ValueError("The attribute 'y_dot' must be provided.")
-    if check_energy_ and not hasattr(hs, 'k_dot'):
+    if check_energy_ and not (hasattr(hs, 'k_dot') or hasattr(hs, 'yk_dot')):
         raise ValueError(
-            "In order to check energy for a time-dependent system, the attribute 'k_dot' must be provided."
+            "In order to check energy for a time-dependent system, 'k_dot' or 'yk_dot' must be provided."
         )
     if params.check_energy and not hasattr(hs, 'hamiltonian'):
         raise ValueError("In order to check energy, the attribute 'hamiltonian' must be provided.")
+
+    backend = params.backend
+    jnp_mod: Any = None
+    if backend == 'cupy':
+        cp = _import_cupy()
+        y0 = cp.asarray(y0)
+    elif backend == 'numba':
+        _import_numba()
+    elif backend == 'jax':
+        jax_mod, jnp_mod, _ = _import_jax()
+        cfg = getattr(jax_mod, 'config', None)
+        if cfg is not None and getattr(cfg, 'jax_enable_x64', True) is False:
+            params.logger.warning(
+                "JAX float64 mode is disabled (`jax_enable_x64=False`). "
+                "Enable `jax.config.update('jax_enable_x64', True)` for full symplectic precision."
+            )
 
     xp = get_array_module(y0)
     immutable = is_immutable_array(y0)
@@ -722,6 +813,78 @@ def solve_ivp_sympext(
     integrator = _build_explicit_integrator(params.solver, step_)
 
     custom_coupling = hasattr(hs, 'coupling') and callable(hs.coupling)
+
+    # Optional compiled backends: Numba @njit or JAX jit+lax.scan
+    if backend in ('numba', 'jax'):
+        can_compile_ext = (
+            events is None
+            and command is None
+            and not exact_t_eval
+            and _step_observer is None
+            and (backend == 'jax' or not custom_coupling)
+        )
+        if can_compile_ext:
+            times_c = np.linspace(t0, tf, nstep + 1, dtype=np.float64)
+            t_eval_c: NDArray[np.float64] = times_c.copy() if t_eval_arr is None else t_eval_arr
+            eval_idx_c: NDArray[np.intp] = (
+                _match_eval_indices(times_c, t_eval_c) if store_trajectory else np.empty(0, dtype=np.intp)
+            )
+            y_ext0_host = to_numpy(y_)
+            if backend == 'numba':
+                t_c, y_ext_c, dist_c = run_numba_sympext(
+                    integrator=integrator,
+                    hs=hs,
+                    t0=t0,
+                    y_ext0=y_ext0_host,
+                    m=m,
+                    nstep=nstep,
+                    eval_indices=eval_idx_c,
+                    check_energy=check_energy_,
+                    omega=omega,
+                    diss=diss,
+                    projection=projection,
+                    tol=params.tol,
+                    max_iter=params.max_iter,
+                    store_trajectory=store_trajectory,
+                )
+            else:
+                assert jnp_mod is not None
+                jax_ext_solver = make_jax_sympext_solver(
+                    integrator=integrator,
+                    hs=hs,
+                    m=m,
+                    eval_indices=eval_idx_c,
+                    nstep=nstep,
+                    check_energy=check_energy_,
+                    omega=omega,
+                    diss=diss,
+                    projection=projection,
+                    tol=params.tol,
+                    max_iter=params.max_iter,
+                    store_trajectory=store_trajectory,
+                )
+                t_j, y_j, d_j = jax_ext_solver(t0, jnp_mod.asarray(y_ext0_host))
+                t_c = np.asarray(to_numpy(t_j), dtype=np.float64)
+                y_ext_c = to_numpy(y_j)
+                dist_c = float(to_numpy(d_j))
+            y_phys_c = 0.5 * (y_ext_c[:m, :] + y_ext_c[m:two_m, :])
+            sol_c = OdeSolution(t=t_c, y=y_phys_c, step=step_)
+            sol_c.proj_dist = dist_c
+            sol_c.projection = 'none' if projection is None else projection
+            if check_energy_:
+                sol_c.k = 0.5 * y_ext_c[-1, :]
+            if store_trajectory and params.check_energy:
+                sol_c.err = hs._compute_energy(sol_c)
+            return sol_c
+        params.logger.warning(
+            f"backend='{backend}' cannot compile extended loops with events, command, exact_t_eval, "
+            f"or custom Numba coupling; falling back to Python step loop."
+        )
+        if backend == 'jax':
+            assert jnp_mod is not None
+            y_ = jnp_mod.asarray(to_numpy(y_))
+            xp = jnp_mod
+            immutable = True
 
     # Precompute coupling and dissipation coefficients once per unique stage step h
     stage_cache: dict[float, tuple[float, float, complex, float, float]] = {}
@@ -835,26 +998,43 @@ def solve_ivp_sympext(
         buf[m:two_m] = um * _z1_scratch + up * z2
         return buf
 
+    has_yk_dot = hasattr(hs, 'yk_dot') and callable(hs.yk_dot)
+    y_dot_fn = hs.y_dot
+    k_dot_fn = getattr(hs, 'k_dot', None)
+    yk_dot_fn = getattr(hs, 'yk_dot', None) if has_yk_dot else None
+
+    def _eval_rhs(t_val: float, state, check: bool):
+        if check:
+            if yk_dot_fn is not None:
+                dy, dk = yk_dot_fn(t_val, state)
+                return xp.asarray(dy), xp.reshape(xp.asarray(dk), ())
+            assert k_dot_fn is not None
+            return xp.asarray(y_dot_fn(t_val, state)), xp.reshape(xp.asarray(k_dot_fn(t_val, state)), ())
+        return xp.asarray(y_dot_fn(t_val, state)), None
+
     def _chi_ext(h: float, t: float, y, check: bool = False):
         if immutable:
             y1 = y[:m]
-            y2 = y[m:two_m] + h * xp.asarray(hs.y_dot(t, y1))
-            k_part = y[two_m:] + h * xp.reshape(xp.asarray(hs.k_dot(t, y1)), (1,)) if check else None
-            y1 = y1 + h * xp.asarray(hs.y_dot(t, y2))
-            if check:
-                k_part = k_part + h * xp.reshape(xp.asarray(hs.k_dot(t, y2)), (1,))
+            dy1, dk1 = _eval_rhs(t, y1, check)
+            y2 = y[m:two_m] + h * dy1
+            dy2, dk2 = _eval_rhs(t, y2, check)
+            y1 = y1 + h * dy2
+            if check and dk1 is not None and dk2 is not None:
+                k_part = y[two_m:] + h * xp.reshape(dk1, (1,)) + h * xp.reshape(dk2, (1,))
                 out = xp.concatenate((y1, y2, k_part))
             else:
                 out = xp.concatenate((y1, y2))
             out = _apply_coupling(h, out)
             return _apply_dissipate_fast(h, out)
 
-        y[m:two_m] += h * xp.asarray(hs.y_dot(t, y[:m]))
-        if check:
-            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[:m])), ())
-        y[:m] += h * xp.asarray(hs.y_dot(t, y[m:two_m]))
-        if check:
-            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[m:two_m])), ())
+        dy1, dk1 = _eval_rhs(t, y[:m], check)
+        y[m:two_m] += h * dy1
+        if check and dk1 is not None:
+            y[-1] += h * dk1
+        dy2, dk2 = _eval_rhs(t, y[m:two_m], check)
+        y[:m] += h * dy2
+        if check and dk2 is not None:
+            y[-1] += h * dk2
         y = _apply_coupling(h, y)
         return _apply_dissipate_fast(h, y)
 
@@ -864,23 +1044,79 @@ def solve_ivp_sympext(
             out = _apply_coupling(h, out)
             y1 = out[:m]
             y2 = out[m:two_m]
-            y1 = y1 + h * xp.asarray(hs.y_dot(t, y2))
-            k_part = out[two_m:] + h * xp.reshape(xp.asarray(hs.k_dot(t, y2)), (1,)) if check else None
-            y2 = y2 + h * xp.asarray(hs.y_dot(t, y1))
-            if check:
-                k_part = k_part + h * xp.reshape(xp.asarray(hs.k_dot(t, y1)), (1,))
+            dy2, dk2 = _eval_rhs(t, y2, check)
+            y1 = y1 + h * dy2
+            dy1, dk1 = _eval_rhs(t, y1, check)
+            y2 = y2 + h * dy1
+            if check and dk1 is not None and dk2 is not None:
+                k_part = out[two_m:] + h * xp.reshape(dk2, (1,)) + h * xp.reshape(dk1, (1,))
                 return xp.concatenate((y1, y2, k_part))
             return xp.concatenate((y1, y2))
 
         y = _apply_dissipate_fast(h, y)
         y = _apply_coupling(h, y)
-        y[:m] += h * xp.asarray(hs.y_dot(t, y[m:two_m]))
-        if check:
-            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[m:two_m])), ())
-        y[m:two_m] += h * xp.asarray(hs.y_dot(t, y[:m]))
-        if check:
-            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[:m])), ())
+        dy2, dk2 = _eval_rhs(t, y[m:two_m], check)
+        y[:m] += h * dy2
+        if check and dk2 is not None:
+            y[-1] += h * dk2
+        dy1, dk1 = _eval_rhs(t, y[:m], check)
+        y[m:two_m] += h * dy1
+        if check and dk1 is not None:
+            y[-1] += h * dk1
         return y
+
+    can_merge_ext = (omega is None) and (diss is None) and (not immutable)
+
+    def _step_ext_merged(integ: SymplecticIntegrator, t_s: float, y_s, check: bool):
+        """
+        Merged extended-phase-space step when omega is None and diss is None:
+        - Autonomous: merges BOTH adjacent y1 and y2 updates (~2x fewer y_dot calls).
+        - Non-autonomous: merges adjacent same-time y1 updates (25% fewer RHS calls).
+        """
+        if not hs._time_dependent:
+            # Autonomous: A = update y2 from y1, B = update y1 from y2
+            dy, _ = _eval_rhs(t_s, y_s[:m], False)
+            y_s[m:two_m] += integ._merged_first * dy
+            t_s += integ._merged_first
+            for hb, ha in integ._merged_pairs:
+                dy2, _ = _eval_rhs(t_s, y_s[m:two_m], False)
+                y_s[:m] += hb * dy2
+                dy1, _ = _eval_rhs(t_s, y_s[:m], False)
+                y_s[m:two_m] += ha * dy1
+                t_s += ha
+            return y_s
+
+        # Non-autonomous: adjacent chi(h0, t+h0) and chi_star(h1, t+h0) share exact time t+h0
+        seq = integ._sequence
+        for j in range(0, len(seq), 2):
+            h0 = seq[j][0]
+            h1 = seq[j + 1][0]
+            t_mid = t_s + h0
+            dy1, dk1 = _eval_rhs(t_mid, y_s[:m], check)
+            y_s[m:two_m] += h0 * dy1
+            if check and dk1 is not None:
+                y_s[-1] += h0 * dk1
+            h_sum = h0 + h1
+            dy2, dk2 = _eval_rhs(t_mid, y_s[m:two_m], check)
+            y_s[:m] += h_sum * dy2
+            if check and dk2 is not None:
+                y_s[-1] += h_sum * dk2
+            dy1b, dk1b = _eval_rhs(t_mid, y_s[:m], check)
+            y_s[m:two_m] += h1 * dy1b
+            if check and dk1b is not None:
+                y_s[-1] += h1 * dk1b
+            t_s = t_mid + h1
+        return y_s
+
+    _chi_ext_ = partial(_chi_ext, check=check_energy_)
+    _chi_ext_star_ = partial(_chi_ext_star, check=check_energy_)
+
+    def _step_ext(integ: SymplecticIntegrator, t_s: float, y_s, check: bool):
+        if can_merge_ext:
+            return _step_ext_merged(integ, t_s, y_s, check)
+        if check:
+            return integ._integrate_onestep(t_s, y_s, _chi_ext_, _chi_ext_star_)[1]
+        return integ._integrate_onestep(t_s, y_s, _chi_ext, _chi_ext_star)[1]
 
     def _residual(mu, t: float, y):
         if immutable:
@@ -889,26 +1125,23 @@ def solve_ivp_sympext(
             y_pert = y.copy()
             y_pert[:m] += mu
             y_pert[m:two_m] -= mu
-        y_next = integrator._integrate_onestep(t, y_pert, _chi_ext, _chi_ext_star)[1]
+        y_next = _step_ext(integrator, t, y_pert, False)
         return y_next[:m] - y_next[m:two_m] + 2.0 * mu
 
-    def _fast_mu(func: Callable, tol: float, alpha: float):
-        _mu = xp.zeros(m, dtype=dtype)
+    def _fast_mu(func: Callable, tol: float, alpha: float, mu_init):
+        _mu = mu_init
         for _ in range(params.max_iter):
             res_val = func(_mu)
-            if float(to_numpy(xp.linalg.norm(res_val))) < tol:
-                return _mu, True
-            diff = alpha * res_val
-            _mu = _mu + diff
-            if float(to_numpy(xp.linalg.norm(diff))) < tol:
-                if float(to_numpy(xp.linalg.norm(func(_mu)))) < tol:
-                    return _mu, True
+            res_norm = float(to_numpy(xp.linalg.norm(res_val)))
+            if res_norm < tol:
+                return _mu + alpha * res_val, True
+            _mu = _mu + alpha * res_val
         return _mu, False
 
-    def _refine_mu(t: float, y):
+    def _refine_mu(t: float, y, mu_init):
         objective = partial(_residual, t=t, y=y)
         alpha = -0.25
-        mu, converged = _fast_mu(objective, params.tol, alpha)
+        mu, converged = _fast_mu(objective, params.tol, alpha, mu_init)
         if converged:
             return mu, True
         mu_host = to_numpy(mu)
@@ -970,9 +1203,6 @@ def solve_ivp_sympext(
         eval_indices = np.empty(0, dtype=np.intp)
         n_eval_pts = 0
 
-    _chi_ext_ = partial(_chi_ext, check=check_energy_)
-    _chi_ext_star_ = partial(_chi_ext_star, check=check_energy_)
-
     def _extract_phys(y_ext):
         return 0.5 * (y_ext[:m] + y_ext[m:two_m])
 
@@ -982,14 +1212,15 @@ def solve_ivp_sympext(
         tracker = _EventTracker(event_list, t0, to_numpy(_extract_phys(y_)), (m,), host_dtype)
 
         def _substep_ext(dt_sub: float, t_start: float, y_start):
-            sub_integ = integrator.with_step(dt_sub)
-            y_copy = y_start if is_immutable_array(y_start) else y_start.copy()
-            return sub_integ._integrate_onestep(t_start, y_copy, _chi_ext_, _chi_ext_star_)[1]
+            y_copy = y_start if immutable else y_start.copy()
+            return _step_ext(integrator.with_step(dt_sub), t_start, y_copy, check_energy_)
 
     _projection = 'none' if projection is None else projection
     proj_dist, count = 0.0, 0
     terminated = False
     t_final = t0
+    mu_prev: Any = None
+    mu_prev2: Any = None
     pbar = _ProgressBar(nstep, enabled=params.progress, desc=f"{integrator.name}-ext")
     try:
         for step_idx, t in enumerate(times):
@@ -1000,9 +1231,12 @@ def solve_ivp_sympext(
                     t_target = float(t_eval_pts[count])
                     dt_delta = t_target - t_val
                     if exact_t_eval and abs(dt_delta) > 1e-14:
-                        y_exact = integrator.with_step(dt_delta)._integrate_onestep(
-                            t_val, y_ if immutable else y_.copy(), _chi_ext_, _chi_ext_star_
-                        )[1]
+                        y_exact = _step_ext(
+                            integrator.with_step(dt_delta),
+                            t_val,
+                            y_ if immutable else y_.copy(),
+                            check_energy_,
+                        )
                         t_out[count] = t_target
                         y_out[..., count] = to_numpy(y_exact)
                     else:
@@ -1021,8 +1255,16 @@ def solve_ivp_sympext(
             if step_idx < nstep:
                 y_prev = y_ if (tracker is None or immutable) else y_.copy()
                 if _projection == 'symmetric':
-                    mu_, _success = _refine_mu(t_val, y_[:end_idx])
+                    if mu_prev is None:
+                        mu_init = xp.zeros(m, dtype=dtype)
+                    elif mu_prev2 is None:
+                        mu_init = mu_prev if immutable else mu_prev.copy()
+                    else:
+                        mu_init = 2.0 * mu_prev - mu_prev2
+                    mu_, _success = _refine_mu(t_val, y_[:end_idx], mu_init)
                     if _success:
+                        mu_prev2 = mu_prev
+                        mu_prev = mu_ if immutable else mu_.copy()
                         if immutable:
                             parts_pre = [y_[:m] + mu_, y_[m:two_m] - mu_]
                             if check_energy_:
@@ -1033,7 +1275,7 @@ def solve_ivp_sympext(
                             y_[m:two_m] -= mu_
                     else:
                         _projection = 'midpoint'
-                y_ = integrator._integrate_onestep(t_val, y_, _chi_ext_, _chi_ext_star_)[1]
+                y_ = _step_ext(integrator, t_val, y_, check_energy_)
                 if _projection == 'midpoint':
                     y_, _dist = _midpoint(y_)
                 elif _projection == 'symmetric':
@@ -1143,6 +1385,7 @@ def solve_ivp_symp_implicit(
     count = 0
     terminated = False
     t_final = t0
+    k_prev: NDArray[Any] | None = None
     pbar = _ProgressBar(nstep, enabled=params.progress, desc=str(integrator.name))
     try:
         for step_idx, t in enumerate(times):
@@ -1170,7 +1413,7 @@ def solve_ivp_symp_implicit(
 
             if step_idx < nstep:
                 y_prev = y_.copy() if tracker is not None else None
-                y_ = integrator._integrate_onestep(t_val, y_, y_dot)[1]
+                _, y_, k_prev = integrator._integrate_onestep_with_stages(t_val, y_, y_dot, k_prev=k_prev)
                 pbar.update(step_idx + 1)
                 if tracker is not None:
                     t_next = float(times[step_idx + 1])

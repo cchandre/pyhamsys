@@ -104,6 +104,72 @@ def chi_potential_star(
     return t + h, x_new, p_new, k - h * dvdt(t, x)
 
 
+class _SeparableChi:
+    """Picklable callable implementing one elementary separable splitting sub-map."""
+
+    def __init__(
+        self,
+        dT_dp: Callable,
+        dV_dq: Callable,
+        dV_dt: Callable | None,
+        order: str,
+        kind: str,
+        partner: '_SeparableChi | None' = None,
+    ) -> None:
+        self.dT_dp = dT_dp
+        self.dV_dq = dV_dq
+        self.dV_dt = dV_dt
+        self.order = order
+        self.kind = kind
+        if partner is None:
+            self._separable_spec: tuple[Callable, Callable, Callable | None, str] | None = (
+                dT_dp, dV_dq, dV_dt, order
+            )
+            self._separable_partner: _SeparableChi | None = None
+        else:
+            self._separable_spec = None
+            self._separable_partner = partner
+
+    def _split_state(self, y):
+        has_k = (len(y) % 2 == 1)
+        if has_k:
+            if self.dV_dt is None:
+                raise ValueError("Odd-length state vector implies k tracking, so 'dV_dt' must be provided.")
+            half = (len(y) - 1) // 2
+            return y[:half], y[half:2 * half], y[-1], True
+        half = len(y) // 2
+        return y[:half], y[half:], None, False
+
+    def _drift_kick(self, h: float, t: float, y):
+        xp = get_array_module(y)
+        q, p, k, has_k = self._split_state(y)
+        q_new = q + h * xp.asarray(self.dT_dp(p))
+        p_new = p - h * xp.asarray(self.dV_dq(t, q_new))
+        if has_k and self.dV_dt is not None:
+            k_new = k - h * xp.reshape(xp.asarray(self.dV_dt(t, q_new)), ())
+            return xp.concatenate((q_new, p_new, xp.reshape(k_new, (1,))))
+        return xp.concatenate((q_new, p_new))
+
+    def _kick_drift(self, h: float, t: float, y):
+        xp = get_array_module(y)
+        q, p, k, has_k = self._split_state(y)
+        p_new = p - h * xp.asarray(self.dV_dq(t, q))
+        q_new = q + h * xp.asarray(self.dT_dp(p_new))
+        if has_k and self.dV_dt is not None:
+            k_new = xp.reshape(k - h * xp.reshape(xp.asarray(self.dV_dt(t, q)), ()), ())
+            return xp.concatenate((q_new, p_new, xp.reshape(k_new, (1,))))
+        return xp.concatenate((q_new, p_new))
+
+    def __call__(self, h: float, t: float, y):
+        if self.kind == 'dk':
+            return self._drift_kick(h, t, y)
+        if self.kind == 'kd':
+            return self._kick_drift(h, t, y)
+        if self.kind == 'chi_kd':
+            return self._kick_drift(h, t - h, y)
+        return self._drift_kick(h, t + h, y)
+
+
 def make_separable_chi(
     dT_dp: Callable,
     dV_dq: Callable,
@@ -111,8 +177,8 @@ def make_separable_chi(
     order: str = 'drift-kick',
 ) -> tuple[Callable, Callable]:
     """
-    Build a `(chi, chi_star)` pair with signature `(h, t, y) -> y` for separable
-    Hamiltonians H(q, p, t) = T(p) + V(q, t).
+    Build a picklable `(chi, chi_star)` pair with signature `(h, t, y) -> y` for
+    separable Hamiltonians H(q, p, t) = T(p) + V(q, t).
 
     When `dV_dt` is provided, the state vector `y` may optionally include an extra
     scalar component `k` at the end (i.e., `y = [q, p, k]`) to track energy conservation
@@ -121,47 +187,14 @@ def make_separable_chi(
     if order not in ('drift-kick', 'kick-drift'):
         raise ValueError("order must be 'drift-kick' or 'kick-drift'.")
 
-    def _split_state(y):
-        has_k = (len(y) % 2 == 1)
-        if has_k:
-            if dV_dt is None:
-                raise ValueError("Odd-length state vector implies k tracking, so 'dV_dt' must be provided.")
-            half = (len(y) - 1) // 2
-            return y[:half], y[half:2 * half], y[-1], True
-        half = len(y) // 2
-        return y[:half], y[half:], None, False
-
-    def _drift_kick(h: float, t: float, y):
-        xp = get_array_module(y)
-        q, p, k, has_k = _split_state(y)
-        q_new = q + h * xp.asarray(dT_dp(p))
-        p_new = p - h * xp.asarray(dV_dq(t, q_new))
-        if has_k and dV_dt is not None:
-            k_new = k - h * xp.reshape(xp.asarray(dV_dt(t, q_new)), ())
-            return xp.concatenate((q_new, p_new, xp.reshape(k_new, (1,))))
-        return xp.concatenate((q_new, p_new))
-
-    def _kick_drift(h: float, t: float, y):
-        xp = get_array_module(y)
-        q, p, k, has_k = _split_state(y)
-        p_new = p - h * xp.asarray(dV_dq(t, q))
-        q_new = q + h * xp.asarray(dT_dp(p_new))
-        if has_k and dV_dt is not None:
-            k_new = k - h * xp.asarray(dV_dt(t, q))
-            k_new = xp.reshape(k_new, ())
-            return xp.concatenate((q_new, p_new, xp.reshape(k_new, (1,))))
-        return xp.concatenate((q_new, p_new))
-
     if order == 'drift-kick':
-        return _drift_kick, _kick_drift
+        chi = _SeparableChi(dT_dp, dV_dq, dV_dt, order, 'dk')
+        chi_star = _SeparableChi(dT_dp, dV_dq, dV_dt, order, 'kd', partner=chi)
+        return chi, chi_star
 
-    def _chi_kd(h: float, t_end: float, y):
-        return _kick_drift(h, t_end - h, y)
-
-    def _chi_star_kd(h: float, t_start: float, y):
-        return _drift_kick(h, t_start + h, y)
-
-    return _chi_kd, _chi_star_kd
+    chi = _SeparableChi(dT_dp, dV_dq, dV_dt, order, 'chi_kd')
+    chi_star = _SeparableChi(dT_dp, dV_dq, dV_dt, order, 'chi_star_kd', partner=chi)
+    return chi, chi_star
 
 
 def make_verlet_corrector(
@@ -355,6 +388,15 @@ class SymplecticIntegrator:
         alpha_s_ = self.step * np.concatenate((self._alpha_s, np.flip(self._alpha_s)))
         alpha_o_ = np.tile([True, False], len(self._alpha_s))
         self._sequence = tuple((float(h), bool(st)) for h, st in zip(alpha_s_, alpha_o_))
+        hs_seq = [h for h, _ in self._sequence]
+        self._merged_first: float = hs_seq[0]
+        self._merged_pairs: tuple[tuple[float, float], ...] = tuple(
+            (
+                hs_seq[j] + hs_seq[j + 1],
+                (hs_seq[j + 1] + hs_seq[j + 2]) if (j + 2 < len(hs_seq)) else hs_seq[j + 1],
+            )
+            for j in range(0, len(hs_seq), 2)
+        )
 
     @classmethod
     def from_coefficients(
@@ -389,6 +431,78 @@ class SymplecticIntegrator:
         for h, st in self._sequence:
             y = chi(h, t + h, y) if st else chi_star(h, t, y)
             t += h
+        return t, y
+
+    def _integrate_separable_onestep(
+        self,
+        t: float,
+        y,
+        dT_dp: Callable,
+        dV_dq: Callable,
+        dV_dt: Callable | None,
+        order: str,
+        xp,
+        immutable: bool,
+    ):
+        """
+        Execute one full symmetric splitting step for a separable Hamiltonian using
+        merged adjacent stages (2x fewer force evaluations, in-place on mutable arrays).
+        """
+        n_total = len(y)
+        has_k = (n_total % 2 == 1)
+        if has_k and dV_dt is None:
+            raise ValueError("Odd-length state vector implies k tracking, so 'dV_dt' must be provided.")
+        half = (n_total - 1) // 2 if has_k else n_total // 2
+
+        if immutable:
+            q = y[:half]
+            p = y[half:2 * half]
+            k = y[-1] if has_k else None
+            if order == 'drift-kick':
+                q = q + self._merged_first * xp.asarray(dT_dp(p))
+                t += self._merged_first
+                for hb, ha in self._merged_pairs:
+                    p = p - hb * xp.asarray(dV_dq(t, q))
+                    if has_k and dV_dt is not None:
+                        k = k - hb * xp.reshape(xp.asarray(dV_dt(t, q)), ())
+                    q = q + ha * xp.asarray(dT_dp(p))
+                    t += ha
+            else:
+                p = p - self._merged_first * xp.asarray(dV_dq(t, q))
+                if has_k and dV_dt is not None:
+                    k = k - self._merged_first * xp.reshape(xp.asarray(dV_dt(t, q)), ())
+                for ha, hb in self._merged_pairs:
+                    q = q + ha * xp.asarray(dT_dp(p))
+                    t += ha
+                    p = p - hb * xp.asarray(dV_dq(t, q))
+                    if has_k and dV_dt is not None:
+                        k = k - hb * xp.reshape(xp.asarray(dV_dt(t, q)), ())
+            if has_k:
+                return t, xp.concatenate((q, p, xp.reshape(k, (1,))))
+            return t, xp.concatenate((q, p))
+
+        # Mutable fast path: operate directly on slice views without per-stage allocations
+        q = y[:half]
+        p = y[half:2 * half]
+        if order == 'drift-kick':
+            q += self._merged_first * xp.asarray(dT_dp(p))
+            t += self._merged_first
+            for hb, ha in self._merged_pairs:
+                p -= hb * xp.asarray(dV_dq(t, q))
+                if has_k and dV_dt is not None:
+                    y[-1] -= hb * xp.reshape(xp.asarray(dV_dt(t, q)), ())
+                q += ha * xp.asarray(dT_dp(p))
+                t += ha
+        else:
+            p -= self._merged_first * xp.asarray(dV_dq(t, q))
+            if has_k and dV_dt is not None:
+                y[-1] -= self._merged_first * xp.reshape(xp.asarray(dV_dt(t, q)), ())
+            for ha, hb in self._merged_pairs:
+                q += ha * xp.asarray(dT_dp(p))
+                t += ha
+                p -= hb * xp.asarray(dV_dq(t, q))
+                if has_k and dV_dt is not None:
+                    y[-1] -= hb * xp.reshape(xp.asarray(dV_dt(t, q)), ())
         return t, y
 
 
@@ -483,6 +597,18 @@ class ImplicitSymplecticIntegrator:
             self.b = np.array([5.0 / 18.0, 4.0 / 9.0, 5.0 / 18.0], dtype=np.float64)
             self.c = np.array([0.5 - s15 / 10.0, 0.5, 0.5 + s15 / 10.0], dtype=np.float64)
         self.nstages = len(self.b)
+        # Precompute Lagrange collocation extrapolation matrix E[i, j] = L_j(1 + c_i)
+        s = self.nstages
+        E = np.ones((s, s), dtype=np.float64)
+        for i in range(s):
+            tau = 1.0 + self.c[i]
+            for j in range(s):
+                prod = 1.0
+                for col_idx in range(s):
+                    if col_idx != j:
+                        prod *= (tau - self.c[col_idx]) / (self.c[j] - self.c[col_idx])
+                E[i, j] = prod
+        self.E = E
 
     def with_step(self, step: float) -> 'ImplicitSymplecticIntegrator':
         return ImplicitSymplecticIntegrator(self.name, step, tol=self.tol, max_iter=self.max_iter)
@@ -501,16 +627,24 @@ class ImplicitSymplecticIntegrator:
             J[:, j] = (fp - fm) / (2.0 * eps)
         return J
 
-    def _integrate_onestep(
-        self, t: float, y: NDArray, y_dot: Callable, jac: Callable | None = None
-    ) -> tuple[float, NDArray]:
+    def _integrate_onestep_with_stages(
+        self,
+        t: float,
+        y: NDArray,
+        y_dot: Callable,
+        jac: Callable | None = None,
+        k_prev: NDArray[Any] | None = None,
+    ) -> tuple[float, NDArray, NDArray[Any]]:
         h = self.step
         s = self.nstages
         d = y.size
         is_complex = np.iscomplexobj(y)
         dtype = np.complex128 if is_complex else np.float64
-        f0 = np.asarray(y_dot(t, y), dtype=dtype).ravel()
-        K: NDArray[Any] = np.tile(f0, (s, 1))
+        if k_prev is not None:
+            K: NDArray[Any] = self.E @ k_prev
+        else:
+            f0 = np.asarray(y_dot(t, y), dtype=dtype).ravel()
+            K = np.tile(f0, (s, 1))
 
         # 1) Fast fixed-point iteration first (optimal for non-stiff steps)
         converged = False
@@ -575,4 +709,10 @@ class ImplicitSymplecticIntegrator:
                     raise RuntimeError(f"Implicit integrator {self.name} failed to converge at t={t}: {sol_r.message}")
                 K = sol_r.x.reshape((s, d))
 
-        return t + h, y + h * (self.b @ K)
+        return t + h, y + h * (self.b @ K), K
+
+    def _integrate_onestep(
+        self, t: float, y: NDArray, y_dot: Callable, jac: Callable | None = None
+    ) -> tuple[float, NDArray]:
+        t_next, y_next, _ = self._integrate_onestep_with_stages(t, y, y_dot, jac=jac)
+        return t_next, y_next

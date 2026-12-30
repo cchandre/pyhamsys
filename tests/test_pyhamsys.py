@@ -1,7 +1,9 @@
 import dataclasses
 import logging
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 import warnings
 from pathlib import Path
 
@@ -11,6 +13,7 @@ from scipy.io import loadmat
 import pyhamsys
 from pyhamsys import (
     ALL_METHODS,
+    BACKENDS,
     IMPLICIT_METHODS,
     IVP_METHODS,
     METHODS,
@@ -21,6 +24,7 @@ from pyhamsys import (
     SymplecticIntegrator,
     adjust_step,
     antiderivative,
+    available_backends,
     cart2sph,
     check_symplecticity,
     chi_potential,
@@ -32,7 +36,11 @@ from pyhamsys import (
     get_array_module,
     get_last_elements,
     make_array,
+    make_jax_symp_solver,
+    make_jax_sympext_solver,
+    make_numba_separable_stepper,
     make_numba_symplectic_stepper,
+    make_numba_sympext_stepper,
     make_separable_chi,
     make_verlet_corrector,
     padwrap,
@@ -49,7 +57,22 @@ from pyhamsys import (
 )
 from pyhamsys.pyhamsys import CustomFormatter, clean_keywords, is_yoshida_format
 from pyhamsys.utils import _msd_1d_fft
-from unittest import mock
+
+
+def _picklable_dT_dp(p):
+    return p
+
+
+def _picklable_dV_dq(t, q):
+    return np.sin(q)
+
+
+def _picklable_pend_ydot(t, y):
+    return np.array([y[1], -np.sin(y[0])])
+
+
+def _picklable_pend_ham(t, y):
+    return 0.5 * y[1] ** 2 - np.cos(y[0])
 
 try:
     import sympy as sp
@@ -1178,6 +1201,533 @@ class TestDisplaySpeedEnsembleAndPlotting(unittest.TestCase):
             plot_wavefunction(sol_psi, np.linspace(-1, 1, 8), mode='snapshots')
             with self.assertRaises(ValueError):
                 plot_wavefunction(sol_psi, np.linspace(-1, 1, 8), mode='invalid')
+
+    def test_merged_separable_matches_unmerged_and_reduces_evals(self):
+        eps = 0.25
+        for order in ('drift-kick', 'kick-drift'):
+            calls_merged = [0]
+            calls_unmerged = [0]
+
+            def dT_dp(p):
+                return p
+
+            def dV_dq_m(t, q):
+                calls_merged[0] += 1
+                return -eps * (np.sin(q - t) + np.sin(q))
+
+            def dV_dq_u(t, q):
+                calls_unmerged[0] += 1
+                return -eps * (np.sin(q - t) + np.sin(q))
+
+            def dV_dt(t, q):
+                return eps * float(np.sum(np.sin(q - t)))
+
+            chi_m, chi_star_m = make_separable_chi(dT_dp, dV_dq_m, dV_dt=dV_dt, order=order)
+            chi_u, chi_star_u = make_separable_chi(dT_dp, dV_dq_u, dV_dt=dV_dt, order=order)
+            y0 = np.array([0.4, 1.1, 0.2, -0.3, 0.0])
+            t_eval = np.linspace(0.0, 1.0, 11)
+            params = Parameters(step=0.05, solver='BM4', display=False)
+
+            sol_m = solve_ivp_symp(chi_m, chi_star_m, (0.0, 1.0), y0, t_eval=t_eval, params=params)
+            # Wrap chi_u so merged path is bypassed and unmerged chi/chi_star sequence runs
+            sol_u = solve_ivp_symp(
+                lambda h, t, y: chi_u(h, t, y),
+                lambda h, t, y: chi_star_u(h, t, y),
+                (0.0, 1.0),
+                y0,
+                t_eval=t_eval,
+                params=params,
+            )
+            np.testing.assert_allclose(sol_m.y, sol_u.y, atol=1e-13)
+            self.assertLess(calls_merged[0], int(0.6 * calls_unmerged[0]))
+
+    def test_merged_extended_matches_unmerged_and_reduces_evals(self):
+        eps = 0.05
+        # Autonomous system (both y1 and y2 adjacent updates merge)
+        calls_auto_m = [0]
+        calls_auto_u = [0]
+
+        def ydot_auto_m(t, y):
+            calls_auto_m[0] += 1
+            return np.array([y[1], -np.sin(y[0])])
+
+        def ydot_auto_u(t, y):
+            calls_auto_u[0] += 1
+            return np.array([y[1], -np.sin(y[0])])
+
+        hs_auto_m = HamSys(ndof=1, y_dot=ydot_auto_m, hamiltonian=lambda t, y: 0.5 * y[1] ** 2 - np.cos(y[0]))
+        hs_auto_u = HamSys(ndof=1, y_dot=ydot_auto_u, hamiltonian=lambda t, y: 0.5 * y[1] ** 2 - np.cos(y[0]))
+        t_eval = np.linspace(0.0, 2.0, 21)
+        y0 = np.array([0.8, 0.3])
+        sol_am = hs_auto_m.integrate(
+            y0, t_eval, Parameters(step=0.05, solver='BM4', extension=True, projection='midpoint', display=False)
+        )
+        # omega=0.0 produces identical mathematical flow (cos(0)=1, sin(0)=0) via unmerged path
+        sol_au = hs_auto_u.integrate(
+            y0, t_eval, Parameters(step=0.05, solver='BM4', extension=True, omega=0.0, projection='midpoint',
+                                   display=False)
+        )
+        np.testing.assert_allclose(sol_am.y, sol_au.y, atol=1e-13)
+        self.assertLess(calls_auto_m[0], int(0.6 * calls_auto_u[0]))
+
+        # Non-autonomous system with symmetric projection (warm-started _refine_mu + merged stages)
+        calls_na_m = [0]
+        calls_na_u = [0]
+
+        def ydot_na_m(t, y):
+            calls_na_m[0] += 1
+            return np.array([y[1], eps * (np.sin(y[0] - t) + np.sin(y[0]))])
+
+        def ydot_na_u(t, y):
+            calls_na_u[0] += 1
+            return np.array([y[1], eps * (np.sin(y[0] - t) + np.sin(y[0]))])
+
+        def kdot_na(t, y):
+            return -eps * np.sin(y[0] - t)
+
+        def ham_na(t, y):
+            return 0.5 * y[1] ** 2 + eps * (np.cos(y[0] - t) + np.cos(y[0]))
+
+        hs_na_m = HamSys(ndof=1.5, y_dot=ydot_na_m, k_dot=kdot_na, hamiltonian=ham_na)
+        hs_na_u = HamSys(ndof=1.5, y_dot=ydot_na_u, k_dot=kdot_na, hamiltonian=ham_na)
+        sol_nm = hs_na_m.integrate(
+            y0, t_eval,
+            Parameters(step=0.05, solver='BM4', extension=True, projection='symmetric', check_energy=True,
+                       display=False),
+        )
+        sol_nu = hs_na_u.integrate(
+            y0, t_eval,
+            Parameters(step=0.05, solver='BM4', extension=True, omega=0.0, projection='symmetric', check_energy=True,
+                       display=False),
+        )
+        np.testing.assert_allclose(sol_nm.y, sol_nu.y, atol=1e-10)
+        self.assertLess(sol_nm.err, 1e-9)
+        self.assertLess(calls_na_m[0], int(0.8 * calls_na_u[0]))
+
+    def test_yk_dot_combined_hook_across_solvers(self):
+        eps = 0.05
+
+        def y_dot(t, y):
+            return np.array([y[1], eps * (np.sin(y[0] - t) + np.sin(y[0]))])
+
+        def k_dot(t, y):
+            return -eps * np.sin(y[0] - t)
+
+        def yk_dot(t, y):
+            s = np.sin(y[0] - t)
+            return np.array([y[1], eps * (s + np.sin(y[0]))]), -eps * float(s)
+
+        def ham(t, y):
+            return 0.5 * y[1] ** 2 + eps * (np.cos(y[0] - t) + np.cos(y[0]))
+
+        hs_sep = HamSys(ndof=1.5, y_dot=y_dot, k_dot=k_dot, hamiltonian=ham)
+        hs_comb = HamSys(ndof=1.5, y_dot=y_dot, yk_dot=yk_dot, hamiltonian=ham)
+        self.assertIn('yk_dot', repr(hs_comb))
+
+        y0 = np.array([0.7, 0.25])
+        t_eval = np.linspace(0.0, 2.0, 21)
+        for p in (
+            Parameters(
+                step=0.05, solver='BM4', extension=True, projection='midpoint', check_energy=True, display=False
+            ),
+            Parameters(
+                step=0.05, solver='BM4', extension=True, projection='symmetric', check_energy=True, display=False
+            ),
+            Parameters(step=0.1, solver='GL6', check_energy=True, tol=1e-13, display=False),
+            Parameters(step=0.1, solver='DOP853', check_energy=True, tol=1e-11, display=False),
+        ):
+            s1 = hs_sep.integrate(y0, t_eval, p)
+            s2 = hs_comb.integrate(y0, t_eval, p)
+            np.testing.assert_allclose(s1.y, s2.y, atol=1e-13)
+            np.testing.assert_allclose(s1.k, s2.k, atol=1e-13)
+            self.assertAlmostEqual(float(s1.err), float(s2.err), places=12)
+
+    def test_gl_collocation_extrapolation_and_rhs_reduction(self):
+        for name in ('IM2', 'GL4', 'GL6'):
+            integ = ImplicitSymplecticIntegrator(name, 0.1)
+            # Verify Lagrange extrapolation matrix E is exact for polynomials up to degree s - 1
+            for deg in range(integ.nstages):
+                vals_prev = integ.c ** deg
+                vals_next_expected = (1.0 + integ.c) ** deg
+                np.testing.assert_allclose(integ.E @ vals_prev, vals_next_expected, atol=1e-13)
+
+        # Verify warm-started GL6 matches cold-started GL6 and uses fewer RHS evaluations
+        calls_warm = [0]
+        calls_cold = [0]
+
+        def ydot_warm(t, y):
+            calls_warm[0] += 1
+            return np.array([y[1], -np.sin(y[0])])
+
+        def ydot_cold(t, y):
+            calls_cold[0] += 1
+            return np.array([y[1], -np.sin(y[0])])
+
+        y0 = np.array([1.0, 0.2])
+        t_eval = np.linspace(0.0, 4.0, 41)
+        params = Parameters(step=0.1, solver='GL6', tol=1e-13, display=False)
+        sol_warm = solve_ivp_symp_implicit(ydot_warm, (0.0, 4.0), y0, params=params, t_eval=t_eval)
+
+        integ = ImplicitSymplecticIntegrator('GL6', 0.1, tol=1e-13)
+        y_curr = y0.copy()
+        t_curr = 0.0
+        for _ in range(40):
+            t_curr, y_curr = integ._integrate_onestep(t_curr, y_curr, ydot_cold)
+
+        np.testing.assert_allclose(sol_warm.y[:, -1], y_curr, atol=1e-12)
+        self.assertLess(calls_warm[0], calls_cold[0])
+
+
+def _make_fake_numba():
+    def _njit(fn=None, **kwargs):
+        def _wrap(func):
+            def _wrapped(*args, **kw):
+                return func(*args, **kw)
+            _wrapped._is_numba_dispatcher = True
+            return _wrapped
+        return _wrap(fn) if fn is not None else _wrap
+
+    return SimpleNamespace(njit=_njit)
+
+
+def _make_fake_jax():
+    def _jit(fn):
+        return fn
+
+    def _fori_loop(lower, upper, body_fun, init_val):
+        val = init_val
+        for i in range(int(lower), int(upper)):
+            val = body_fun(i, val)
+        return val
+
+    def _while_loop(cond_fun, body_fun, init_val):
+        val = init_val
+        while bool(cond_fun(val)):
+            val = body_fun(val)
+        return val
+
+    def _scan(f, init, xs):
+        carry = init
+        ys = []
+        for x in xs:
+            carry, y = f(carry, x)
+            ys.append(y)
+        if not ys:
+            return carry, np.empty((0,))
+        if isinstance(ys[0], tuple):
+            n_fields = len(ys[0])
+            stacked = tuple(np.stack([item[k] for item in ys], axis=0) for k in range(n_fields))
+            return carry, stacked
+        return carry, np.stack(ys, axis=0)
+
+    def _vmap(fn, in_axes=(None, 0)):
+        def _vmapped(*args):
+            n_batch = None
+            for arg, ax in zip(args, in_axes):
+                if ax is not None:
+                    n_batch = len(arg)
+                    break
+            assert n_batch is not None
+            outs = []
+            for b in range(n_batch):
+                call_args = [arg if ax is None else arg[b] for arg, ax in zip(args, in_axes)]
+                outs.append(fn(*call_args))
+            if isinstance(outs[0], tuple):
+                return tuple(np.stack([o[k] for o in outs], axis=0) for k in range(len(outs[0])))
+            return np.stack(outs, axis=0)
+        return _vmapped
+
+    lax = SimpleNamespace(fori_loop=_fori_loop, while_loop=_while_loop, scan=_scan)
+    cfg = SimpleNamespace(jax_enable_x64=True)
+    jax = SimpleNamespace(jit=_jit, vmap=_vmap, lax=lax, config=cfg)
+    return jax, np, lax
+
+
+class _FakeCuPyArray(np.ndarray):
+    def get(self):
+        return np.asarray(self).copy()
+
+
+_FakeCuPyArray.__module__ = 'cupy._core.core'
+
+
+def _make_fake_cupy():
+    def _wrap(arr):
+        if isinstance(arr, np.ndarray):
+            return arr.view(_FakeCuPyArray)
+        return arr
+
+    cp = SimpleNamespace(
+        float64=np.float64,
+        complex128=np.complex128,
+        asarray=lambda a, dtype=None: _wrap(np.asarray(a, dtype=dtype)),
+        zeros=lambda shape, dtype=np.float64: _wrap(np.zeros(shape, dtype=dtype)),
+        empty=lambda shape, dtype=np.float64: _wrap(np.empty(shape, dtype=dtype)),
+        tile=lambda a, reps: _wrap(np.tile(np.asarray(a), reps)),
+        concatenate=lambda seq, axis=0: _wrap(np.concatenate([np.asarray(x) for x in seq], axis=axis)),
+        reshape=lambda a, shape: _wrap(np.reshape(np.asarray(a), shape)),
+        result_type=np.result_type,
+        linalg=SimpleNamespace(norm=lambda x: np.linalg.norm(np.asarray(x))),
+    )
+    return cp
+
+
+class TestAccelerationBackends(unittest.TestCase):
+    def test_backend_validation_and_missing_optional_imports(self):
+        self.assertEqual(BACKENDS, ('numpy', 'numba', 'jax', 'cupy'))
+        avail = available_backends()
+        self.assertTrue(avail['numpy'])
+        for key in ('numba', 'jax', 'cupy'):
+            self.assertIn(key, avail)
+            self.assertIsInstance(avail[key], bool)
+
+        with self.assertRaises(ValueError):
+            Parameters(step=0.1, backend='unknown')
+
+        hs = HamSys(ndof=1, y_dot=_picklable_pend_ydot, hamiltonian=_picklable_pend_ham)
+        hs.set_separable_splitting(_picklable_dT_dp, _picklable_dV_dq)
+        y0 = np.array([0.8, 0.2])
+        t_eval = np.linspace(0.0, 0.5, 6)
+
+        with mock.patch('pyhamsys.accelerate.importlib.import_module', side_effect=ImportError('missing')):
+            for bname in ('numba', 'jax', 'cupy'):
+                with self.assertRaises(ImportError):
+                    hs.integrate(y0, t_eval, Parameters(step=0.1, solver='BM4', backend=bname, display=False))
+                with self.assertRaises(ImportError):
+                    hs.integrate(
+                        y0, t_eval, Parameters(step=0.1, solver='BM4', extension=True, backend=bname, display=False)
+                    )
+
+    def test_numba_backend_separable_general_and_extended(self):
+        fake_nb = _make_fake_numba()
+        eps = 0.05
+        y0 = np.array([0.7, 0.25])
+        t_eval = np.linspace(0.0, 1.5, 16)
+
+        def dT_dp(p):
+            return p
+
+        def dV_dq(t, q):
+            return -eps * (np.sin(q - t) + np.sin(q))
+
+        def dV_dt(t, q):
+            return eps * float(np.sum(np.sin(q - t)))
+
+        def y_dot(t, y):
+            return np.array([y[1], eps * (np.sin(y[0] - t) + np.sin(y[0]))])
+
+        def k_dot(t, y):
+            return -eps * float(np.sin(y[0] - t))
+
+        def yk_dot(t, y):
+            s = np.sin(y[0] - t)
+            return np.array([y[1], eps * (s + np.sin(y[0]))]), -eps * float(s)
+
+        def ham(t, y):
+            return 0.5 * y[1] ** 2 + eps * (np.cos(y[0] - t) + np.cos(y[0]))
+
+        with (
+            mock.patch('pyhamsys.accelerate._import_numba', return_value=fake_nb),
+            mock.patch('pyhamsys.solvers._import_numba', return_value=fake_nb),
+        ):
+            # 1) Separable drift-kick and kick-drift (non-autonomous with k)
+            for order in ('drift-kick', 'kick-drift'):
+                hs_sep = HamSys(ndof=1.5, hamiltonian=ham)
+                hs_sep.set_separable_splitting(dT_dp, dV_dq, dV_dt=dV_dt, order=order)
+                s_np = hs_sep.integrate(
+                    y0, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, display=False)
+                )
+                s_nb = hs_sep.integrate(
+                    y0, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, backend='numba', display=False)
+                )
+                np.testing.assert_allclose(s_nb.y, s_np.y, atol=1e-13)
+                np.testing.assert_allclose(s_nb.k, s_np.k, atol=1e-13)
+
+            # 2) Direct standalone Numba factories
+            integ = SymplecticIntegrator('BM4', 0.05)
+            sep_stepper = make_numba_separable_stepper(integ, dT_dp, dV_dq, dV_dt=dV_dt)
+            y_end = sep_stepper(0.0, np.array([0.7, 0.25, 0.0]), 10)
+            self.assertEqual(y_end.shape, (3,))
+
+            ext_stepper = make_numba_sympext_stepper(integ, _picklable_pend_ydot, 2, projection='midpoint')
+            ye_end, dist = ext_stepper(0.0, np.tile(y0, 2), 10)
+            self.assertEqual(ye_end.shape, (4,))
+            self.assertGreaterEqual(dist, 0.0)
+
+            # 3) Extended phase space (midpoint, symmetric, omega, diss, yk_dot, streaming)
+            hs_ext = HamSys(ndof=1.5, y_dot=y_dot, k_dot=k_dot, yk_dot=yk_dot, hamiltonian=ham)
+            for p_kwargs in (
+                dict(projection='midpoint', check_energy=True),
+                dict(projection='symmetric', check_energy=True),
+                dict(omega=10.0, check_energy=True),
+                dict(omega=10.0, diss=0.5, check_energy=False),
+            ):
+                p_np = Parameters(step=0.05, solver='BM4', extension=True, display=False, **p_kwargs)
+                p_nb = Parameters(step=0.05, solver='BM4', extension=True, backend='numba', display=False, **p_kwargs)
+                s_np = hs_ext.integrate(y0, t_eval, p_np)
+                s_nb = hs_ext.integrate(y0, t_eval, p_nb)
+                np.testing.assert_allclose(s_nb.y, s_np.y, atol=1e-11)
+                if p_kwargs.get('check_energy'):
+                    np.testing.assert_allclose(s_nb.k, s_np.k, atol=1e-11)
+
+            # 4) Streaming mode (store_trajectory=False)
+            s_stream = hs_ext.integrate(
+                y0, t_eval,
+                Parameters(
+                    step=0.05, solver='BM4', extension=True, projection='midpoint',
+                    check_energy=True, backend='numba', display=False,
+                ),
+                store_trajectory=False,
+            )
+            self.assertEqual(s_stream.y.shape, (2, 2))
+            self.assertLess(s_stream.err, 1e-8)
+
+    def test_jax_backend_scan_fori_and_vmap_ensemble(self):
+        fake_jax, fake_jnp, fake_lax = _make_fake_jax()
+        eps = 0.05
+        y0 = np.array([0.7, 0.25])
+        t_eval = np.linspace(0.0, 1.5, 16)
+
+        def dT_dp(p):
+            return p
+
+        def dV_dq(t, q):
+            return -eps * (np.sin(q - t) + np.sin(q))
+
+        def dV_dt(t, q):
+            return eps * np.sum(np.sin(q - t))
+
+        def y_dot(t, y):
+            return np.array([y[1], eps * (np.sin(y[0] - t) + np.sin(y[0]))])
+
+        def yk_dot(t, y):
+            s = np.sin(y[0] - t)
+            return np.array([y[1], eps * (s + np.sin(y[0]))]), -eps * s
+
+        def ham(t, y):
+            return 0.5 * y[1] ** 2 + eps * (np.cos(y[0] - t) + np.cos(y[0]))
+
+        with (
+            mock.patch('pyhamsys.accelerate._import_jax', return_value=(fake_jax, fake_jnp, fake_lax)),
+            mock.patch('pyhamsys.solvers._import_jax', return_value=(fake_jax, fake_jnp, fake_lax)),
+            mock.patch('pyhamsys.hamsys._import_jax', return_value=(fake_jax, fake_jnp, fake_lax)),
+        ):
+            # 1) Separable drift-kick & kick-drift via jax.lax.scan
+            hs_sep = HamSys(ndof=1.5, hamiltonian=ham)
+            hs_sep.set_separable_splitting(dT_dp, dV_dq, dV_dt=dV_dt, order='drift-kick')
+            s_np = hs_sep.integrate(y0, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, display=False))
+            s_jx = hs_sep.integrate(
+                y0, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, backend='jax', display=False)
+            )
+            np.testing.assert_allclose(s_jx.y, s_np.y, atol=1e-13)
+            np.testing.assert_allclose(s_jx.k, s_np.k, atol=1e-13)
+
+            # 2) Direct standalone JAX factories
+            integ = SymplecticIntegrator('BM4', 0.05)
+            eval_idx = np.arange(0, 11, dtype=np.intp)
+            j_symp = make_jax_symp_solver(integ, hs_sep.chi, hs_sep.chi_star, eval_idx, 10)
+            tj, yj = j_symp(0.0, np.array([0.7, 0.25, 0.0]))
+            self.assertEqual(yj.shape, (3, 11))
+            self.assertEqual(tj.shape, (11,))
+
+            # 3) Extended phase space (midpoint, symmetric, omega, streaming)
+            hs_ext = HamSys(ndof=1.5, y_dot=y_dot, yk_dot=yk_dot, hamiltonian=ham)
+            j_ext = make_jax_sympext_solver(integ, hs_ext, 2, eval_idx, 10, check_energy=True)
+            tje, yje, dj = j_ext(0.0, np.array([0.7, 0.25, 0.7, 0.25, 0.0]))
+            self.assertEqual(yje.shape, (5, 11))
+            self.assertEqual(tje.shape, (11,))
+            self.assertGreaterEqual(float(dj), 0.0)
+
+            for p_kwargs in (
+                dict(projection='midpoint', check_energy=True),
+                dict(projection='symmetric', check_energy=True),
+                dict(omega=10.0, check_energy=True),
+            ):
+                p_np = Parameters(step=0.05, solver='BM4', extension=True, display=False, **p_kwargs)
+                p_jx = Parameters(step=0.05, solver='BM4', extension=True, backend='jax', display=False, **p_kwargs)
+                s_np = hs_ext.integrate(y0, t_eval, p_np)
+                s_jx = hs_ext.integrate(y0, t_eval, p_jx)
+                np.testing.assert_allclose(s_jx.y, s_np.y, atol=1e-10)
+                np.testing.assert_allclose(s_jx.k, s_np.k, atol=1e-10)
+
+            # Streaming mode with JAX fori_loop
+            s_stream = hs_sep.integrate(
+                y0, t_eval,
+                Parameters(step=0.05, solver='BM4', check_energy=True, backend='jax', display=False),
+                store_trajectory=False,
+            )
+            self.assertEqual(s_stream.y.shape, (2, 2))
+            self.assertLess(s_stream.err, 1e-8)
+
+            # 4) Fused jax.vmap ensemble for both separable and extended solvers
+            ics = [np.array([0.5 + 0.2 * k, 0.1 * k]) for k in range(4)]
+            sols_sep_np = hs_sep.integrate_ensemble(
+                ics, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, display=False), max_workers=1
+            )
+            sols_sep_jx = hs_sep.integrate_ensemble(
+                ics, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, backend='jax', display=False)
+            )
+            self.assertEqual(len(sols_sep_jx), 4)
+            for s1, s2 in zip(sols_sep_np, sols_sep_jx):
+                np.testing.assert_allclose(s2.y, s1.y, atol=1e-13)
+                np.testing.assert_allclose(s2.k, s1.k, atol=1e-13)
+
+            sols_ext_np = hs_ext.integrate_ensemble(
+                ics, t_eval,
+                Parameters(step=0.05, solver='BM4', extension=True, projection='midpoint', check_energy=True,
+                           display=False),
+                max_workers=1,
+            )
+            sols_ext_jx = hs_ext.integrate_ensemble(
+                ics, t_eval,
+                Parameters(step=0.05, solver='BM4', extension=True, projection='midpoint', check_energy=True,
+                           backend='jax', display=False),
+            )
+            self.assertEqual(len(sols_ext_jx), 4)
+            for s1, s2 in zip(sols_ext_np, sols_ext_jx):
+                np.testing.assert_allclose(s2.y, s1.y, atol=1e-12)
+                np.testing.assert_allclose(s2.k, s1.k, atol=1e-12)
+
+    def test_cupy_backend_gpu_transfer_and_equivalence(self):
+        fake_cp = _make_fake_cupy()
+        hs = HamSys(ndof=1, y_dot=_picklable_pend_ydot, hamiltonian=_picklable_pend_ham)
+        hs.set_separable_splitting(_picklable_dT_dp, _picklable_dV_dq)
+        y0 = np.array([0.8, 0.2])
+        t_eval = np.linspace(0.0, 1.0, 11)
+
+        with (
+            mock.patch('pyhamsys.solvers._import_cupy', return_value=fake_cp),
+            mock.patch('pyhamsys.backend.importlib.import_module', return_value=fake_cp),
+        ):
+            s_sep_np = hs.integrate(y0, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, display=False))
+            s_sep_cp = hs.integrate(
+                y0, t_eval, Parameters(step=0.05, solver='BM4', check_energy=True, backend='cupy', display=False)
+            )
+            np.testing.assert_allclose(s_sep_cp.y, s_sep_np.y, atol=1e-13)
+
+            s_ext_np = hs.integrate(
+                y0, t_eval, Parameters(step=0.05, solver='BM4', extension=True, check_energy=True, display=False)
+            )
+            s_ext_cp = hs.integrate(
+                y0, t_eval,
+                Parameters(step=0.05, solver='BM4', extension=True, check_energy=True, backend='cupy', display=False),
+            )
+            np.testing.assert_allclose(s_ext_cp.y, s_ext_np.y, atol=1e-13)
+
+    def test_integrate_ensemble_process_pool_picklable(self):
+        hs = HamSys(ndof=1, y_dot=_picklable_pend_ydot, hamiltonian=_picklable_pend_ham)
+        hs.set_separable_splitting(_picklable_dT_dp, _picklable_dV_dq)
+        ics = [np.array([0.4 + 0.2 * k, 0.1 * k]) for k in range(4)]
+        t_eval = np.linspace(0.0, 1.0, 11)
+
+        for ext in (False, True):
+            p = Parameters(step=0.05, solver='BM4', extension=ext, check_energy=True, display=False)
+            sols_seq = hs.integrate_ensemble(ics, t_eval, p, max_workers=1)
+            sols_proc = hs.integrate_ensemble(ics, t_eval, p, max_workers=2, executor='process', chunksize=2)
+            self.assertEqual(len(sols_proc), 4)
+            for s1, s2 in zip(sols_seq, sols_proc):
+                np.testing.assert_allclose(s2.y, s1.y, atol=1e-14)
+                self.assertAlmostEqual(float(s2.err), float(s1.err), places=13)
 
 
 if __name__ == '__main__':

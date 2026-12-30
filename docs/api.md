@@ -162,6 +162,7 @@ class Parameters:
     omega: float | None = None
     diss: float | None = None
     progress: bool = False
+    backend: str = 'numpy'   # 'numpy', 'numba', 'jax', or 'cupy'
 ```
 
 Integration configuration dataclass. Exposes a per-instance `logger` attribute (excluded from `dataclasses.asdict`) backed by the standard `"pyhamsys"` package logger.
@@ -217,9 +218,15 @@ class ImplicitSymplecticIntegrator(
 
 ### Splitting & Acceleration Helpers
 
+- `BACKENDS`: `('numpy', 'numba', 'jax', 'cupy')`
+- `available_backends() -> dict[str, bool]`
 - `make_separable_chi(dT_dp, dV_dq, dV_dt=None, order='drift-kick') -> tuple[Callable, Callable]`
 - `make_verlet_corrector(dT_dp, dV_dq) -> tuple[Callable, Callable]`
 - `make_numba_symplectic_stepper(integrator, chi_njit, chi_star_njit) -> Callable`
+- `make_numba_separable_stepper(integrator, dT_dp, dV_dq, dV_dt=None, order='drift-kick') -> Callable`
+- `make_numba_sympext_stepper(integrator, y_dot, m, k_dot=None, yk_dot=None, ...) -> Callable`
+- `make_jax_symp_solver(integrator, chi, chi_star, eval_indices, nstep, store_trajectory=True) -> Callable`
+- `make_jax_sympext_solver(integrator, hs, m, eval_indices, nstep, ...) -> Callable`
 - `chi_potential(h, t, x, p, k=None, dvdx=None, dvdt=None)`
 - `chi_potential_star(h, t, x, p, k=None, dvdx=None, dvdt=None)`
 

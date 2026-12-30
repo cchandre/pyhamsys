@@ -1,3 +1,11 @@
+from .accelerate import (
+    BACKENDS,
+    available_backends,
+    make_jax_symp_solver,
+    make_jax_sympext_solver,
+    make_numba_separable_stepper,
+    make_numba_sympext_stepper,
+)
 from .backend import get_array_module, to_numpy
 from .diagnostics import check_symplecticity, estimate_order
 from .hamsys import HamSys
@@ -48,6 +56,7 @@ __all__ = [
     "__date__",
     "__version__",
     "ALL_METHODS",
+    "BACKENDS",
     "IMPLICIT_METHODS",
     "IVP_METHODS",
     "METHODS",
@@ -58,6 +67,7 @@ __all__ = [
     "SymplecticIntegrator",
     "adjust_step",
     "antiderivative",
+    "available_backends",
     "cart2sph",
     "check_symplecticity",
     "chi_potential",
@@ -69,7 +79,11 @@ __all__ = [
     "get_array_module",
     "get_last_elements",
     "make_array",
+    "make_jax_symp_solver",
+    "make_jax_sympext_solver",
+    "make_numba_separable_stepper",
     "make_numba_symplectic_stepper",
+    "make_numba_sympext_stepper",
     "make_separable_chi",
     "make_verlet_corrector",
     "padwrap",

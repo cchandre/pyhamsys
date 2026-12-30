@@ -43,21 +43,22 @@ params = Parameters(                # integration parameters
 
 ## Hamiltonian system and equations of motion
 def y_dot(t, y):
-    x, p = np.split(y, 2)
-    return np.concatenate((p, epsilon * (np.sin(x - t) + np.sin(x))), axis=None)
+    x, p = y[:N], y[N:]
+    return np.concatenate((p, epsilon * (np.sin(x - t) + np.sin(x))))
 
 
-def k_dot(t, y):
-    x = np.split(y, 2)[0]
-    return -epsilon * np.sum(np.sin(x - t))
+def yk_dot(t, y):
+    x, p = y[:N], y[N:]
+    sin_xt = np.sin(x - t)
+    return np.concatenate((p, epsilon * (sin_xt + np.sin(x)))), -epsilon * float(np.sum(sin_xt))
 
 
 def hamiltonian(t, y):
-    x, p = np.split(y, 2)
+    x, p = y[:N], y[N:]
     return np.sum(p ** 2 / 2 + epsilon * (np.cos(x - t) + np.cos(x)))
 
 
-hs = HamSys(ndof=N + 0.5, y_dot=y_dot, k_dot=k_dot, hamiltonian=hamiltonian)
+hs = HamSys(ndof=N + 0.5, y_dot=y_dot, yk_dot=yk_dot, hamiltonian=hamiltonian)
 
 ## Initial conditions
 x0 = 2 * np.pi * np.random.random(N)

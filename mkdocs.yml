@@ -14,4 +14,5 @@ plugins:
 
 nav:
   - Home: index.md
+  - User Guide & Tutorials: guide.md
   - API Reference: api.md

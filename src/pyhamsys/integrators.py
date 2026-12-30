@@ -31,6 +31,7 @@ from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy.linalg import lu_factor, lu_solve
 from scipy.optimize import root
 
 from .backend import get_array_module
@@ -389,6 +390,53 @@ class SymplecticIntegrator:
         return t, y
 
 
+def make_numba_symplectic_stepper(
+    integrator: SymplecticIntegrator,
+    chi_njit: Callable,
+    chi_star_njit: Callable,
+) -> Callable:
+    """
+    Compile a multi-step symplectic integration loop using Numba `@njit` for
+    high-speed low-DOF integrations (requires optional `numba` package).
+
+    Args:
+        integrator : SymplecticIntegrator
+            Configured symplectic splitting integrator.
+        chi_njit : numba CPUDispatcher
+            `@numba.njit`-compiled `chi(h, t, y) -> y`.
+        chi_star_njit : numba CPUDispatcher
+            `@numba.njit`-compiled `chi_star(h, t, y) -> y`.
+
+    Returns:
+        callable
+            Compiled `stepper(t0, y0, nsteps) -> y_final`.
+    """
+    try:
+        from numba import njit
+    except ImportError as exc:
+        raise ImportError("Optional package 'numba' is required for make_numba_symplectic_stepper.") from exc
+
+    hs_arr = np.array([h for h, _ in integrator._sequence], dtype=np.float64)
+    st_arr = np.array([st for _, st in integrator._sequence], dtype=np.bool_)
+    n_stages = len(hs_arr)
+
+    @njit
+    def _stepper(t0: float, y0: NDArray[np.float64], nsteps: int) -> NDArray[np.float64]:
+        t = t0
+        y = y0.copy()
+        for _ in range(nsteps):
+            for k in range(n_stages):
+                h = hs_arr[k]
+                if st_arr[k]:
+                    y = chi_njit(h, t + h, y)
+                else:
+                    y = chi_star_njit(h, t, y)
+                t += h
+        return y
+
+    return _stepper
+
+
 class ImplicitSymplecticIntegrator:
     """
     Implicit Gauss-Legendre symplectic Runge-Kutta integrators:
@@ -437,7 +485,23 @@ class ImplicitSymplecticIntegrator:
     def with_step(self, step: float) -> 'ImplicitSymplecticIntegrator':
         return ImplicitSymplecticIntegrator(self.name, step, tol=self.tol, max_iter=self.max_iter)
 
-    def _integrate_onestep(self, t: float, y: NDArray, y_dot: Callable) -> Tuple[float, NDArray]:
+    def _estimate_jacobian(self, t: float, y: NDArray, y_dot: Callable, dtype) -> NDArray:
+        d = y.size
+        eps = 1e-7
+        J = np.empty((d, d), dtype=dtype)
+        for j in range(d):
+            yp = y.copy()
+            ym = y.copy()
+            yp[j] += eps
+            ym[j] -= eps
+            fp = np.asarray(y_dot(t, yp), dtype=dtype).ravel()
+            fm = np.asarray(y_dot(t, ym), dtype=dtype).ravel()
+            J[:, j] = (fp - fm) / (2.0 * eps)
+        return J
+
+    def _integrate_onestep(
+        self, t: float, y: NDArray, y_dot: Callable, jac: Optional[Callable] = None
+    ) -> Tuple[float, NDArray]:
         h = self.step
         s = self.nstages
         d = y.size
@@ -446,9 +510,10 @@ class ImplicitSymplecticIntegrator:
         f0 = np.asarray(y_dot(t, y), dtype=dtype).ravel()
         K = np.tile(f0, (s, 1))
 
-        # Fast fixed-point iteration first (sufficient for non-stiff steps)
+        # 1) Fast fixed-point iteration first (optimal for non-stiff steps)
         converged = False
-        for _ in range(self.max_iter):
+        fp_iters = min(15, self.max_iter)
+        for _ in range(fp_iters):
             K_new = np.empty_like(K)
             for i in range(s):
                 yi = y + h * (self.A[i] @ K)
@@ -459,7 +524,30 @@ class ImplicitSymplecticIntegrator:
                 converged = True
                 break
 
-        # Fallback to Newton/Krylov root finder for stiff steps
+        # 2) Simplified Newton with single LU factorization of I - h * (A kron J)
+        if not converged:
+            try:
+                J = (
+                    np.asarray(jac(t + 0.5 * h, y), dtype=dtype).reshape((d, d))
+                    if jac is not None
+                    else self._estimate_jacobian(t + 0.5 * h, y, y_dot, dtype)
+                )
+                M = np.eye(s * d, dtype=dtype) - h * np.kron(self.A, J)
+                lu_piv = lu_factor(M)
+                for _ in range(self.max_iter):
+                    res_mat = np.empty_like(K)
+                    for i in range(s):
+                        yi = y + h * (self.A[i] @ K)
+                        res_mat[i] = K[i] - np.asarray(y_dot(t + self.c[i] * h, yi), dtype=dtype).ravel()
+                    delta = lu_solve(lu_piv, res_mat.ravel()).reshape((s, d))
+                    K = K - delta
+                    if np.linalg.norm(delta) <= self.tol * (1.0 + np.linalg.norm(K)):
+                        converged = True
+                        break
+            except Exception:
+                converged = False
+
+        # 3) Final fallback to SciPy root solver
         if not converged:
             def _res(k_flat: NDArray) -> NDArray:
                 k_mat = k_flat.reshape((s, d))

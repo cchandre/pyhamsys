@@ -27,32 +27,32 @@
 
 import numpy as np
 import sympy as sp
-import matplotlib.pyplot as plt
-from pyhamsys import HamSys, Parameters
+from pyhamsys import HamSys, Parameters, plot_phase_space
 
 ## Parameters
-epsilon = 0.027					# parameter of the Hamiltonian system
-timestep = 2 * np.pi / 50		# integration timestep 
-N = 50  						# number of trajectories
-nf = 1000						# number of points on the Poincaré section per trajectory
+epsilon = 0.027                     # parameter of the Hamiltonian system
+timestep = 2 * np.pi / 50           # integration timestep
+N = 50                              # number of trajectories
+nf = 1000                           # number of points on the Poincaré section per trajectory
 
 ## Hamiltonian system
-hamiltonian = lambda q, p, t: p**2 / 2 + epsilon * (sp.cos(q - t) + sp.cos(q))
+hamiltonian = lambda q, p, t: p ** 2 / 2 + epsilon * (sp.cos(q - t) + sp.cos(q))
 
 hs = HamSys(ndof=N + 0.5)
 hs.compute_vector_field(hamiltonian, vectorized=True)
-	
+
 ## Initial conditions
 x0 = 2 * np.pi * np.random.random(N)
 p0 = np.random.random(N)
 y0 = np.concatenate((x0, p0), axis=None)
 
 ## Integration
-sol = hs.integrate(y0, 2 * np.pi * np.arange(nf + 1), params=Parameters(step=timestep, extension=True))
+sol = hs.integrate(
+    y0,
+    2 * np.pi * np.arange(nf + 1),
+    params=Parameters(step=timestep, extension=True, check_energy=True, progress=True),
+)
+print(sol)
 
 ## Plot of the Poincaré section
-fig, ax = plt.subplots()
-x, p = np.split(sol.y, 2)
-ax.plot(x % (2 * np.pi), p, '.b')
-ax.set_xlim((0, 2 * np.pi))
-plt.show()
+plot_phase_space(sol, mod=2 * np.pi, linestyle='none', marker='.', color='b', show=True)

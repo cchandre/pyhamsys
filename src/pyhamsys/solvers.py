@@ -29,6 +29,9 @@ from dataclasses import dataclass
 from functools import partial
 import inspect
 import logging
+import os
+import sys
+import time
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -43,17 +46,94 @@ _PACKAGE_LOGGER = logging.getLogger("pyhamsys")
 _PACKAGE_LOGGER.addHandler(logging.NullHandler())
 
 
+def format_duration(seconds: float) -> str:
+    """Format an elapsed duration in seconds into a human-readable string."""
+    if seconds < 1e-3:
+        return f"{seconds * 1e6:.1f} us"
+    if seconds < 1.0:
+        return f"{seconds * 1e3:.2f} ms"
+    if seconds < 60.0:
+        return f"{seconds:.3f} s"
+    mins, rem = divmod(seconds, 60.0)
+    if mins < 60.0:
+        return f"{int(mins)}m {rem:.1f}s"
+    hours, mins = divmod(mins, 60.0)
+    return f"{int(hours)}h {int(mins)}m {rem:.0f}s"
+
+
 class CustomFormatter(logging.Formatter):
     GRAY = "\033[90m"
     RED = "\033[91m"
     RESET = "\033[0m"
     FORMAT = "        %(message)s"
 
+    def _use_color(self) -> bool:
+        if os.environ.get("NO_COLOR") is not None:
+            return False
+        stream = getattr(sys, "stderr", None)
+        return bool(stream is not None and hasattr(stream, "isatty") and stream.isatty())
+
     def format(self, record):
-        color = self.RED if record.levelno >= logging.ERROR else self.GRAY
-        log_fmt = f"{color}{self.FORMAT}{self.RESET}"
+        if self._use_color():
+            color = self.RED if record.levelno >= logging.ERROR else self.GRAY
+            log_fmt = f"{color}{self.FORMAT}{self.RESET}"
+        else:
+            log_fmt = self.FORMAT
         formatter = logging.Formatter(log_fmt)
         return formatter.format(record)
+
+
+class _ProgressBar:
+    """Zero-dependency inline progress bar (uses `tqdm` automatically if installed)."""
+
+    def __init__(self, total: int, enabled: bool = False, desc: str = "Integrating") -> None:
+        self.total = max(1, int(total))
+        self.enabled = bool(enabled)
+        self.desc = desc
+        self._start = time.perf_counter()
+        self._last_draw = 0.0
+        self._tqdm = None
+        self._count = 0
+        if self.enabled:
+            try:
+                from tqdm import tqdm
+
+                self._tqdm = tqdm(total=self.total, desc=desc, leave=False)
+            except ImportError:
+                self._tqdm = None
+
+    def update(self, step: int) -> None:
+        if not self.enabled:
+            return
+        if self._tqdm is not None:
+            delta = step - self._count
+            if delta > 0:
+                self._tqdm.update(delta)
+                self._count = step
+            return
+        now = time.perf_counter()
+        if step < self.total and (now - self._last_draw) < 0.1:
+            return
+        self._last_draw = now
+        frac = min(1.0, max(0.0, step / self.total))
+        elapsed = now - self._start
+        eta = (elapsed / frac - elapsed) if frac > 1e-6 else 0.0
+        bar_len = 24
+        filled = int(round(bar_len * frac))
+        bar = "#" * filled + "-" * (bar_len - filled)
+        sys.stderr.write(
+            f"\r        {self.desc}: [{bar}] {100.0 * frac:5.1f}% | {format_duration(elapsed)} | ETA {format_duration(eta)}"
+        )
+        sys.stderr.flush()
+
+    def close(self) -> None:
+        if not self.enabled:
+            return
+        if self._tqdm is not None:
+            self._tqdm.close()
+        else:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
 
 
 def _ensure_default_handler() -> None:
@@ -289,7 +369,48 @@ class _EventTracker:
 
 
 class OdeSolution(OptimizeResult):
-    pass
+    def summary(self) -> str:
+        """Return a compact human-readable summary of the integration result."""
+        lines = ["OdeSolution("]
+        solver = getattr(self, 'solver', None)
+        if solver is not None:
+            lines.append(f"  solver     = {solver}")
+        t = getattr(self, 't', None)
+        if t is not None and len(t) > 0:
+            lines.append(f"  t_span     = [{float(t[0]):.6g}, {float(t[-1]):.6g}] ({len(t)} points)")
+        y = getattr(self, 'y', None)
+        if y is not None:
+            lines.append(f"  y.shape    = {y.shape} ({y.dtype})")
+        step = getattr(self, 'step', None)
+        if step is not None:
+            lines.append(f"  step       = {step:.6g}")
+        proj = getattr(self, 'projection', None)
+        if proj is not None:
+            dist = getattr(self, 'proj_dist', None)
+            dist_s = f" (max dist = {dist:.2e})" if dist is not None else ""
+            lines.append(f"  projection = {proj}{dist_s}")
+        err = getattr(self, 'err', None)
+        if err is not None:
+            lines.append(f"  energy_err = {err:.2e}")
+        inv_err = getattr(self, 'invariants_err', None)
+        if inv_err:
+            inv_s = ", ".join(f"{k}={v:.2e}" for k, v in inv_err.items())
+            lines.append(f"  invariants = {inv_s}")
+        t_ev = getattr(self, 't_events', None)
+        if t_ev is not None:
+            counts = [sum(len(c) for c in ev) if isinstance(ev, list) else len(ev) for ev in t_ev]
+            lines.append(f"  events     = {counts}")
+        wall = getattr(self, 'wall_time', None)
+        cpu = getattr(self, 'cpu_time', None)
+        if wall is not None and cpu is not None:
+            lines.append(f"  timing     = {format_duration(wall)} wall / {format_duration(cpu)} cpu")
+        elif cpu is not None:
+            lines.append(f"  cpu_time   = {format_duration(cpu)}")
+        lines.append(")")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.summary()
 
 
 @dataclass
@@ -326,6 +447,8 @@ class Parameters:
             Restraint parameter for extended phase space symplectic solvers. Default is None.
         diss : float, optional
             Dissipation parameter for extended phase space symplectic solvers. Default is None.
+        progress : bool, optional
+            If True, display an inline progress bar during integration. Default is False.
     """
     step: float = np.inf
     solver: Union[str, SymplecticIntegrator, ImplicitSymplecticIntegrator] = 'BM4'
@@ -337,6 +460,7 @@ class Parameters:
     projection: Optional[str] = None
     omega: Optional[float] = None
     diss: Optional[float] = None
+    progress: bool = False
 
     def __post_init__(self):
         self.logger = _DisplayLogger(self.display)
@@ -457,51 +581,56 @@ def solve_ivp_symp(
     count = 0
     terminated = False
     t_final = t0
-    for step_idx, t in enumerate(times):
-        t_val = float(t)
-        t_final = t_val
-        y_phys = _to_physical(t_val, y_kernel) if (
-            command is not None or _step_observer is not None or not store_trajectory
-            or (store_trajectory and count < n_eval_pts and eval_indices[count] == step_idx)
-        ) else None
+    pbar = _ProgressBar(nstep, enabled=params.progress, desc=str(integrator.name))
+    try:
+        for step_idx, t in enumerate(times):
+            t_val = float(t)
+            t_final = t_val
+            y_phys = _to_physical(t_val, y_kernel) if (
+                command is not None or _step_observer is not None or not store_trajectory
+                or (store_trajectory and count < n_eval_pts and eval_indices[count] == step_idx)
+            ) else None
 
-        if store_trajectory:
-            while count < n_eval_pts and eval_indices[count] == step_idx:
-                t_target = float(t_eval_arr[count])
-                dt_delta = t_target - t_val
-                if exact_t_eval and abs(dt_delta) > 1e-14:
-                    y_exact = integrator.with_step(dt_delta)._integrate_onestep(
-                        t_val, y_phys if is_immutable_array(y_phys) else y_phys.copy(), chi, chi_star
-                    )[1]
-                    t_out[count] = t_target
-                    y_out[..., count] = to_numpy(y_exact)
-                else:
-                    t_out[count] = t_val
-                    y_out[..., count] = to_numpy(y_phys)
-                count += 1
-        else:
-            y_last_host = to_numpy(y_phys).copy()
+            if store_trajectory:
+                while count < n_eval_pts and eval_indices[count] == step_idx:
+                    t_target = float(t_eval_arr[count])
+                    dt_delta = t_target - t_val
+                    if exact_t_eval and abs(dt_delta) > 1e-14:
+                        y_exact = integrator.with_step(dt_delta)._integrate_onestep(
+                            t_val, y_phys if is_immutable_array(y_phys) else y_phys.copy(), chi, chi_star
+                        )[1]
+                        t_out[count] = t_target
+                        y_out[..., count] = to_numpy(y_exact)
+                    else:
+                        t_out[count] = t_val
+                        y_out[..., count] = to_numpy(y_phys)
+                    count += 1
+            else:
+                y_last_host = to_numpy(y_phys).copy()
 
-        if _step_observer is not None:
-            _step_observer(t_val, y_phys)
-        if command is not None:
-            command(t_val, y_phys)
+            if _step_observer is not None:
+                _step_observer(t_val, y_phys)
+            if command is not None:
+                command(t_val, y_phys)
 
-        if step_idx < nstep:
-            y_k_prev = y_kernel if (tracker is None or is_immutable_array(y_kernel)) else y_kernel.copy()
-            y_kernel = integrator._integrate_onestep(t_val, y_kernel, chi, chi_star)[1]
-            if tracker is not None:
-                t_next = float(times[step_idx + 1])
-                y_next_phys = _to_physical(t_next, y_kernel)
-                if tracker.check_step(
-                    t_val, t_next, step_, y_k_prev, y_next_phys,
-                    _substep_symp, lambda arr: arr,
-                ):
-                    terminated = True
-                    t_final = t_next
-                    if not store_trajectory:
-                        y_last_host = to_numpy(y_next_phys).copy()
-                    break
+            if step_idx < nstep:
+                y_k_prev = y_kernel if (tracker is None or is_immutable_array(y_kernel)) else y_kernel.copy()
+                y_kernel = integrator._integrate_onestep(t_val, y_kernel, chi, chi_star)[1]
+                pbar.update(step_idx + 1)
+                if tracker is not None:
+                    t_next = float(times[step_idx + 1])
+                    y_next_phys = _to_physical(t_next, y_kernel)
+                    if tracker.check_step(
+                        t_val, t_next, step_, y_k_prev, y_next_phys,
+                        _substep_symp, lambda arr: arr,
+                    ):
+                        terminated = True
+                        t_final = t_next
+                        if not store_trajectory:
+                            y_last_host = to_numpy(y_next_phys).copy()
+                        break
+    finally:
+        pbar.close()
 
     if store_trajectory:
         if terminated:
@@ -650,22 +779,6 @@ def solve_ivp_sympext(
             return buf
         return buf
 
-    def _apply_dissipate(h: float, buf):
-        if diss is None:
-            return buf
-        _, _, _, up, um = _get_stage_factors(h)
-        z1 = buf[:m]
-        z2 = buf[m:two_m]
-        if immutable:
-            parts = (up * z1 + um * z2, um * z1 + up * z2)
-            if buf.size > two_m:
-                parts = parts + (buf[two_m:],)
-            return xp.concatenate(parts)
-        z1_copy = z1.copy()
-        buf[:m] = up * z1_copy + um * z2
-        buf[m:two_m] = um * z1_copy + up * z2
-        return buf
-
     def _midpoint(y):
         y1 = y[:m]
         y2 = y[m:two_m]
@@ -676,13 +789,32 @@ def solve_ivp_sympext(
             if y.size > two_m:
                 parts = parts + (y[two_m:],)
             return xp.concatenate(parts), dist
-        out = y.copy()
-        out[:m] = avg
-        out[m:two_m] = avg
-        return out, dist
+        y[:m] = avg
+        y[m:two_m] = avg
+        return y, dist
 
     def _distance(y) -> float:
         return float(to_numpy(xp.linalg.norm(y[:m] - y[m:two_m])))
+
+    # Reusable scratch slice for dissipation (avoids per-stage allocation on mutable arrays)
+    _z1_scratch = None if immutable else xp.empty(m, dtype=dtype)
+
+    def _apply_dissipate_fast(h: float, buf):
+        if diss is None:
+            return buf
+        _, _, _, up, um = _get_stage_factors(h)
+        if immutable:
+            z1 = buf[:m]
+            z2 = buf[m:two_m]
+            parts = (up * z1 + um * z2, um * z1 + up * z2)
+            if buf.size > two_m:
+                parts = parts + (buf[two_m:],)
+            return xp.concatenate(parts)
+        _z1_scratch[:] = buf[:m]
+        z2 = buf[m:two_m]
+        buf[:m] = up * _z1_scratch + um * z2
+        buf[m:two_m] = um * _z1_scratch + up * z2
+        return buf
 
     def _chi_ext(h: float, t: float, y, check: bool = False):
         if immutable:
@@ -696,21 +828,20 @@ def solve_ivp_sympext(
             else:
                 out = xp.concatenate((y1, y2))
             out = _apply_coupling(h, out)
-            return _apply_dissipate(h, out)
+            return _apply_dissipate_fast(h, out)
 
-        out = y.copy()
-        out[m:two_m] += h * xp.asarray(hs.y_dot(t, out[:m]))
+        y[m:two_m] += h * xp.asarray(hs.y_dot(t, y[:m]))
         if check:
-            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[:m])), ())
-        out[:m] += h * xp.asarray(hs.y_dot(t, out[m:two_m]))
+            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[:m])), ())
+        y[:m] += h * xp.asarray(hs.y_dot(t, y[m:two_m]))
         if check:
-            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[m:two_m])), ())
-        out = _apply_coupling(h, out)
-        return _apply_dissipate(h, out)
+            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[m:two_m])), ())
+        y = _apply_coupling(h, y)
+        return _apply_dissipate_fast(h, y)
 
     def _chi_ext_star(h: float, t: float, y, check: bool = False):
         if immutable:
-            out = _apply_dissipate(h, y)
+            out = _apply_dissipate_fast(h, y)
             out = _apply_coupling(h, out)
             y1 = out[:m]
             y2 = out[m:two_m]
@@ -722,16 +853,15 @@ def solve_ivp_sympext(
                 return xp.concatenate((y1, y2, k_part))
             return xp.concatenate((y1, y2))
 
-        out = y.copy()
-        out = _apply_dissipate(h, out)
-        out = _apply_coupling(h, out)
-        out[:m] += h * xp.asarray(hs.y_dot(t, out[m:two_m]))
+        y = _apply_dissipate_fast(h, y)
+        y = _apply_coupling(h, y)
+        y[:m] += h * xp.asarray(hs.y_dot(t, y[m:two_m]))
         if check:
-            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[m:two_m])), ())
-        out[m:two_m] += h * xp.asarray(hs.y_dot(t, out[:m]))
+            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[m:two_m])), ())
+        y[m:two_m] += h * xp.asarray(hs.y_dot(t, y[:m]))
         if check:
-            out[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, out[:m])), ())
-        return out
+            y[-1] += h * xp.reshape(xp.asarray(hs.k_dot(t, y[:m])), ())
+        return y
 
     def _residual(mu, t: float, y):
         if immutable:
@@ -829,37 +959,53 @@ def solve_ivp_sympext(
     proj_dist, count = 0.0, 0
     terminated = False
     t_final = t0
-    for step_idx, t in enumerate(times):
-        t_val = float(t)
-        t_final = t_val
-        if store_trajectory:
-            while count < n_eval_pts and eval_indices[count] == step_idx:
-                t_target = float(t_eval_arr[count])
-                dt_delta = t_target - t_val
-                if exact_t_eval and abs(dt_delta) > 1e-14:
-                    y_exact = integrator.with_step(dt_delta)._integrate_onestep(
-                        t_val, y_ if immutable else y_.copy(), _chi_ext_, _chi_ext_star_
-                    )[1]
-                    t_out[count] = t_target
-                    y_out[..., count] = to_numpy(y_exact)
-                else:
-                    t_out[count] = t_val
-                    y_out[..., count] = to_numpy(y_)
-                count += 1
-        else:
-            y_last_ext_host = to_numpy(y_).copy()
+    pbar = _ProgressBar(nstep, enabled=params.progress, desc=f"{integrator.name}-ext")
+    try:
+        for step_idx, t in enumerate(times):
+            t_val = float(t)
+            t_final = t_val
+            if store_trajectory:
+                while count < n_eval_pts and eval_indices[count] == step_idx:
+                    t_target = float(t_eval_arr[count])
+                    dt_delta = t_target - t_val
+                    if exact_t_eval and abs(dt_delta) > 1e-14:
+                        y_exact = integrator.with_step(dt_delta)._integrate_onestep(
+                            t_val, y_ if immutable else y_.copy(), _chi_ext_, _chi_ext_star_
+                        )[1]
+                        t_out[count] = t_target
+                        y_out[..., count] = to_numpy(y_exact)
+                    else:
+                        t_out[count] = t_val
+                        y_out[..., count] = to_numpy(y_)
+                    count += 1
+            else:
+                y_last_ext_host = to_numpy(y_).copy()
 
-        if _step_observer is not None:
-            k_obs = float(to_numpy(y_[-1])) / 2.0 if check_energy_ else None
-            _step_observer(t_val, _extract_phys(y_), k_obs)
-        if command is not None:
-            command(t_val, y_[:m])
+            if _step_observer is not None:
+                k_obs = float(to_numpy(y_[-1])) / 2.0 if check_energy_ else None
+                _step_observer(t_val, _extract_phys(y_), k_obs)
+            if command is not None:
+                command(t_val, y_[:m])
 
-        if step_idx < nstep:
-            y_prev = y_ if (tracker is None or immutable) else y_.copy()
-            if _projection == 'symmetric':
-                mu_, _success = _refine_mu(t_val, y_[:end_idx])
-                if _success:
+            if step_idx < nstep:
+                y_prev = y_ if (tracker is None or immutable) else y_.copy()
+                if _projection == 'symmetric':
+                    mu_, _success = _refine_mu(t_val, y_[:end_idx])
+                    if _success:
+                        if immutable:
+                            parts = (y_[:m] + mu_, y_[m:two_m] - mu_)
+                            if check_energy_:
+                                parts = parts + (y_[two_m:],)
+                            y_ = xp.concatenate(parts)
+                        else:
+                            y_[:m] += mu_
+                            y_[m:two_m] -= mu_
+                    else:
+                        _projection = 'midpoint'
+                y_ = integrator._integrate_onestep(t_val, y_, _chi_ext_, _chi_ext_star_)[1]
+                if _projection == 'midpoint':
+                    y_, _dist = _midpoint(y_)
+                elif _projection == 'symmetric':
                     if immutable:
                         parts = (y_[:m] + mu_, y_[m:two_m] - mu_)
                         if check_energy_:
@@ -868,36 +1014,25 @@ def solve_ivp_sympext(
                     else:
                         y_[:m] += mu_
                         y_[m:two_m] -= mu_
+                    _dist = float(to_numpy(xp.linalg.norm(mu_)))
                 else:
-                    _projection = 'midpoint'
-            y_ = integrator._integrate_onestep(t_val, y_, _chi_ext_, _chi_ext_star_)[1]
-            if _projection == 'midpoint':
-                y_, _dist = _midpoint(y_)
-            elif _projection == 'symmetric':
-                if immutable:
-                    parts = (y_[:m] + mu_, y_[m:two_m] - mu_)
-                    if check_energy_:
-                        parts = parts + (y_[two_m:],)
-                    y_ = xp.concatenate(parts)
-                else:
-                    y_[:m] += mu_
-                    y_[m:two_m] -= mu_
-                _dist = float(to_numpy(xp.linalg.norm(mu_)))
-            else:
-                _dist = _distance(y_)
-            if _dist > proj_dist:
-                proj_dist = _dist
-            if tracker is not None:
-                t_next = float(times[step_idx + 1])
-                if tracker.check_step(
-                    t_val, t_next, step_, y_prev, _extract_phys(y_),
-                    _substep_ext, _extract_phys,
-                ):
-                    terminated = True
-                    t_final = t_next
-                    if not store_trajectory:
-                        y_last_ext_host = to_numpy(y_).copy()
-                    break
+                    _dist = _distance(y_)
+                if _dist > proj_dist:
+                    proj_dist = _dist
+                pbar.update(step_idx + 1)
+                if tracker is not None:
+                    t_next = float(times[step_idx + 1])
+                    if tracker.check_step(
+                        t_val, t_next, step_, y_prev, _extract_phys(y_),
+                        _substep_ext, _extract_phys,
+                    ):
+                        terminated = True
+                        t_final = t_next
+                        if not store_trajectory:
+                            y_last_ext_host = to_numpy(y_).copy()
+                        break
+    finally:
+        pbar.close()
 
     if store_trajectory:
         if terminated:
@@ -977,43 +1112,48 @@ def solve_ivp_symp_implicit(
     count = 0
     terminated = False
     t_final = t0
-    for step_idx, t in enumerate(times):
-        t_val = float(t)
-        t_final = t_val
-        if store_trajectory:
-            while count < n_eval_pts and eval_indices[count] == step_idx:
-                t_target = float(t_eval_arr[count])
-                dt_delta = t_target - t_val
-                if exact_t_eval and abs(dt_delta) > 1e-14:
-                    y_exact = integrator.with_step(dt_delta)._integrate_onestep(t_val, y_.copy(), y_dot)[1]
-                    t_out[count] = t_target
-                    y_out[..., count] = y_exact
-                else:
-                    t_out[count] = t_val
-                    y_out[..., count] = y_
-                count += 1
-        else:
-            y_last_host = y_.copy()
+    pbar = _ProgressBar(nstep, enabled=params.progress, desc=str(integrator.name))
+    try:
+        for step_idx, t in enumerate(times):
+            t_val = float(t)
+            t_final = t_val
+            if store_trajectory:
+                while count < n_eval_pts and eval_indices[count] == step_idx:
+                    t_target = float(t_eval_arr[count])
+                    dt_delta = t_target - t_val
+                    if exact_t_eval and abs(dt_delta) > 1e-14:
+                        y_exact = integrator.with_step(dt_delta)._integrate_onestep(t_val, y_.copy(), y_dot)[1]
+                        t_out[count] = t_target
+                        y_out[..., count] = y_exact
+                    else:
+                        t_out[count] = t_val
+                        y_out[..., count] = y_
+                    count += 1
+            else:
+                y_last_host = y_.copy()
 
-        if _step_observer is not None:
-            _step_observer(t_val, y_)
-        if command is not None:
-            command(t_val, y_)
+            if _step_observer is not None:
+                _step_observer(t_val, y_)
+            if command is not None:
+                command(t_val, y_)
 
-        if step_idx < nstep:
-            y_prev = y_.copy() if tracker is not None else None
-            y_ = integrator._integrate_onestep(t_val, y_, y_dot)[1]
-            if tracker is not None:
-                t_next = float(times[step_idx + 1])
-                if tracker.check_step(
-                    t_val, t_next, step_, y_prev, y_,
-                    _substep_imp, lambda arr: arr,
-                ):
-                    terminated = True
-                    t_final = t_next
-                    if not store_trajectory:
-                        y_last_host = y_.copy()
-                    break
+            if step_idx < nstep:
+                y_prev = y_.copy() if tracker is not None else None
+                y_ = integrator._integrate_onestep(t_val, y_, y_dot)[1]
+                pbar.update(step_idx + 1)
+                if tracker is not None:
+                    t_next = float(times[step_idx + 1])
+                    if tracker.check_step(
+                        t_val, t_next, step_, y_prev, y_,
+                        _substep_imp, lambda arr: arr,
+                    ):
+                        terminated = True
+                        t_final = t_next
+                        if not store_trajectory:
+                            y_last_host = y_.copy()
+                        break
+    finally:
+        pbar.close()
 
     if store_trajectory:
         if terminated:

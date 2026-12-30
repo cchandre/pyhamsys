@@ -25,13 +25,14 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from dataclasses import asdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import asdict, replace
 from datetime import datetime
 from functools import partial
 import logging
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 import numpy as xp
 from numpy.typing import ArrayLike
@@ -53,7 +54,9 @@ from .solvers import (
     OdeSolution,
     Parameters,
     _DisplayLogger,
+    _ProgressBar,
     clean_keywords,
+    format_duration,
     solve_ivp_symp,
     solve_ivp_symp_implicit,
     solve_ivp_sympext,
@@ -106,6 +109,12 @@ class HamSys:
         for key, value in kwargs.items():
             if value is not None:
                 setattr(self, key, value)
+
+    def __repr__(self) -> str:
+        ndof_val = self._ndof + 0.5 if self._time_dependent else self._ndof
+        hooks = [h for h in ('y_dot', 'k_dot', 'hamiltonian', 'chi', 'chi_star', 'y_dot_lyap', 'coupling') if hasattr(self, h)]
+        inv_s = f", invariants={list(self.invariants.keys())}" if self.invariants else ""
+        return f"HamSys(ndof={ndof_val}, btype='{self.btype}', hooks={hooks}{inv_s})"
 
     def _split(self, y: xp.ndarray, n: int, check_energy: bool = False):
         ys = xp.split(y[:-1] if check_energy else y, n)
@@ -459,7 +468,8 @@ class HamSys:
 
             return _obs
 
-        start = time.process_time()
+        start_cpu = time.process_time()
+        start_wall = time.perf_counter()
         if is_ivp:
             z0_ivp = z0_host
             if check_energy_:
@@ -618,8 +628,12 @@ class HamSys:
                 if inv_map:
                     sol.invariants_err = online_inv_err
 
-        sol.cpu_time = time.process_time() - start
-        params.logger.info(f"Computation finished in {int(sol.cpu_time)} seconds")
+        sol.solver = str(solver)
+        sol.cpu_time = time.process_time() - start_cpu
+        sol.wall_time = time.perf_counter() - start_wall
+        params.logger.info(
+            f"Computation finished in {format_duration(sol.wall_time)} wall ({format_duration(sol.cpu_time)} cpu)"
+        )
         if getattr(sol, 'err', None) is not None:
             params.logger.info(f"with error in energy = {sol.err:.2e}")
         if getattr(sol, 'invariants_err', None):
@@ -628,6 +642,76 @@ class HamSys:
         if hasattr(sol, 'proj_dist'):
             params.logger.info(f"with projection ({sol.projection}) distance = {sol.proj_dist:.2e}")
         return sol
+
+    def integrate_ensemble(
+        self,
+        z0_list: Sequence[ArrayLike],
+        t_eval: ArrayLike,
+        params: Parameters,
+        max_workers: Optional[int] = None,
+        executor: str = 'thread',
+        events: Optional[Union[Callable, Sequence[Callable]]] = None,
+        exact_t_eval: bool = False,
+        store_trajectory: bool = True,
+        **kwargs,
+    ) -> List[OdeSolution]:
+        """
+        Integrate an ensemble of initial conditions `z0_list` sequentially or in parallel.
+
+        Args:
+            z0_list : sequence of array_like or 2-D array of shape (n_traj, state_dim)
+                Initial conditions to integrate.
+            t_eval : array_like
+                Evaluation times.
+            params : Parameters
+                Integration parameters. Per-trajectory logging/progress is suppressed
+                automatically; set `params.progress=True` to track ensemble progress.
+            max_workers : int, optional
+                Number of parallel workers. `1` runs sequentially; `None` uses executor default.
+            executor : {'thread', 'process'}, optional
+                Concurrency backend when `max_workers != 1`. Default is `'thread'`.
+
+        Returns:
+            list of OdeSolution
+                One solution object per initial condition in `z0_list`.
+        """
+        if executor not in ('thread', 'process'):
+            raise ValueError("executor must be 'thread' or 'process'.")
+        ic_list = [xp.asarray(z0) for z0 in z0_list]
+        sub_params = replace(params, display=False, progress=False)
+
+        def _run_one(z0_i):
+            return self.integrate(
+                z0_i,
+                t_eval,
+                sub_params,
+                events=events,
+                exact_t_eval=exact_t_eval,
+                store_trajectory=store_trajectory,
+                **kwargs,
+            )
+
+        pbar = _ProgressBar(len(ic_list), enabled=params.progress, desc="Ensemble")
+        start_wall = time.perf_counter()
+        results: List[OdeSolution] = []
+        try:
+            if max_workers == 1 or len(ic_list) <= 1:
+                for idx, z0_i in enumerate(ic_list):
+                    results.append(_run_one(z0_i))
+                    pbar.update(idx + 1)
+            else:
+                pool_cls = ThreadPoolExecutor if executor == 'thread' else ProcessPoolExecutor
+                with pool_cls(max_workers=max_workers) as pool:
+                    futures = [pool.submit(_run_one, z0_i) for z0_i in ic_list]
+                    for idx, fut in enumerate(futures):
+                        results.append(fut.result())
+                        pbar.update(idx + 1)
+        finally:
+            pbar.close()
+        params.logger.info(
+            f"Ensemble ({len(ic_list)} trajectories) finished in {format_duration(time.perf_counter() - start_wall)}"
+        )
+        return results
 
     def compute_lyapunov(
         self,
@@ -670,14 +754,15 @@ class HamSys:
             raise ValueError("'tf' must be greater than or equal to 'reortho_dt'.")
 
         filtered_kwargs = clean_keywords(kwargs)
-        start = time.time()
+        start = time.perf_counter()
         t = 0.0
+        pbar = _ProgressBar(n_steps, enabled=params.progress, desc="Lyapunov")
 
         def _advance(t_start: float, t_end: float, state: xp.ndarray) -> xp.ndarray:
             if use_symp:
                 sol_s = solve_ivp_symp(
                     self.chi_lyap, self.chi_lyap_star, (t_start, t_end), state,
-                    t_eval=[t_start, t_end], params=params,
+                    t_eval=[t_start, t_end], params=replace(params, progress=False),
                 )
                 return sol_s.y[:, -1]
             sol_i = solve_ivp(
@@ -695,36 +780,41 @@ class HamSys:
                 raise RuntimeError(f"IVP solver failed during Lyapunov computation: {sol_i.message}")
             return sol_i.y[:, -1]
 
-        if coupled:
-            d = len(z0_arr)
-            lyap_sum = xp.zeros(d, dtype=xp.float64)
-            z = xp.concatenate((z0_arr, xp.eye(d, dtype=xp.float64).ravel()))
-            for _ in range(n_steps):
-                z_next = _advance(t, t + reortho_dt, z)
-                y_part = z_next[:d]
-                Q = z_next[d:].reshape((d, d))
-                q_mat, r_mat = xp.linalg.qr(Q)
-                lyap_sum += xp.log(xp.abs(xp.diag(r_mat)))
-                t += reortho_dt
-                z = xp.concatenate((y_part, q_mat.ravel()))
-            params.logger.info(f"Computation finished in {int(time.time() - start)} seconds")
-            return xp.sort(lyap_sum / t)
+        try:
+            if coupled:
+                d = len(z0_arr)
+                lyap_sum = xp.zeros(d, dtype=xp.float64)
+                z = xp.concatenate((z0_arr, xp.eye(d, dtype=xp.float64).ravel()))
+                for step_i in range(n_steps):
+                    z_next = _advance(t, t + reortho_dt, z)
+                    y_part = z_next[:d]
+                    Q = z_next[d:].reshape((d, d))
+                    q_mat, r_mat = xp.linalg.qr(Q)
+                    lyap_sum += xp.log(xp.abs(xp.diag(r_mat)))
+                    t += reortho_dt
+                    z = xp.concatenate((y_part, q_mat.ravel()))
+                    pbar.update(step_i + 1)
+                params.logger.info(f"Computation finished in {format_duration(time.perf_counter() - start)}")
+                return xp.sort(lyap_sum / t)
 
-        n = len(z0_arr) // 2
-        lyap_sum = xp.zeros((2, n), dtype=xp.float64)
-        z = xp.concatenate((z0_arr, xp.ones(n), xp.zeros(n), xp.zeros(n), xp.ones(n)), axis=None)
-        for _ in range(n_steps):
-            z_next = _advance(t, t + reortho_dt, z)
-            y_part = z_next[:2 * n]
-            Q = xp.moveaxis(z_next[2 * n:].reshape((2, 2, n)), -1, 0)
-            for i in range(n):
-                q_mat, r_mat = xp.linalg.qr(Q[i])
-                lyap_sum[:, i] += xp.log(xp.abs(xp.diag(r_mat)))
-                Q[i] = q_mat
-            t += reortho_dt
-            z = xp.concatenate((y_part, xp.moveaxis(Q, 0, -1)), axis=None)
-        params.logger.info(f"Computation finished in {int(time.time() - start)} seconds")
-        return xp.sort(lyap_sum / t, axis=0)
+            n = len(z0_arr) // 2
+            lyap_sum = xp.zeros((2, n), dtype=xp.float64)
+            z = xp.concatenate((z0_arr, xp.ones(n), xp.zeros(n), xp.zeros(n), xp.ones(n)), axis=None)
+            for step_i in range(n_steps):
+                z_next = _advance(t, t + reortho_dt, z)
+                y_part = z_next[:2 * n]
+                Q = xp.moveaxis(z_next[2 * n:].reshape((2, 2, n)), -1, 0)
+                for i in range(n):
+                    q_mat, r_mat = xp.linalg.qr(Q[i])
+                    lyap_sum[:, i] += xp.log(xp.abs(xp.diag(r_mat)))
+                    Q[i] = q_mat
+                t += reortho_dt
+                z = xp.concatenate((y_part, xp.moveaxis(Q, 0, -1)), axis=None)
+                pbar.update(step_i + 1)
+            params.logger.info(f"Computation finished in {format_duration(time.perf_counter() - start)}")
+            return xp.sort(lyap_sum / t, axis=0)
+        finally:
+            pbar.close()
 
     def save_data(
         self,

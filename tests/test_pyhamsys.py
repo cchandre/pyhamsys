@@ -28,12 +28,18 @@ from pyhamsys import (
     compute_msd,
     estimate_order,
     field_envelope,
+    format_duration,
     get_array_module,
     get_last_elements,
     make_array,
+    make_numba_symplectic_stepper,
     make_separable_chi,
     make_verlet_corrector,
     padwrap,
+    plot_energy_error,
+    plot_invariants,
+    plot_phase_space,
+    plot_wavefunction,
     rotating,
     solve_ivp_symp,
     solve_ivp_symp_implicit,
@@ -41,7 +47,7 @@ from pyhamsys import (
     sph2cart,
     to_numpy,
 )
-from pyhamsys.pyhamsys import clean_keywords, is_yoshida_format
+from pyhamsys.pyhamsys import CustomFormatter, clean_keywords, is_yoshida_format
 from pyhamsys.utils import _msd_1d_fft
 from unittest import mock
 
@@ -1009,6 +1015,131 @@ class TestImplicitCustomCorrectorAndDiagnostics(unittest.TestCase):
         )
         np.testing.assert_allclose(sol.y[0, -1], np.exp(-1j * 3.0), atol=1e-6)
         self.assertLess(sol.err, 1e-12)
+
+
+class TestDisplaySpeedEnsembleAndPlotting(unittest.TestCase):
+    def test_format_duration_and_tty_safe_formatter(self):
+        self.assertIn('us', format_duration(2.5e-4))
+        self.assertIn('ms', format_duration(0.045))
+        self.assertIn('s', format_duration(3.25))
+        self.assertIn('m', format_duration(125.0))
+        self.assertIn('h', format_duration(3725.0))
+
+        fmt = CustomFormatter()
+        rec = logging.LogRecord('pyhamsys', logging.INFO, '', 0, 'hello', (), None)
+        with mock.patch.dict('os.environ', {'NO_COLOR': '1'}):
+            rendered = fmt.format(rec)
+            self.assertNotIn('\033[', rendered)
+            self.assertIn('hello', rendered)
+
+    def test_repr_summary_and_progress_bar(self):
+        hs = HamSys(
+            ndof=1,
+            y_dot=lambda t, y: np.array([y[1], -np.sin(y[0])]),
+            hamiltonian=lambda t, y: float(y[1] ** 2 / 2 - np.cos(y[0])),
+            invariants={'dummy': lambda t, y: 1.0},
+        )
+        self.assertIn("HamSys(ndof=1", repr(hs))
+        self.assertIn("y_dot", repr(hs))
+        self.assertIn("dummy", repr(hs))
+
+        import io
+
+        buf = io.StringIO()
+        with mock.patch('sys.stderr', buf):
+            sol = hs.integrate(
+                np.array([1.2, 0.5]),
+                np.linspace(0.0, 1.0, 11),
+                Parameters(step=0.1, extension=True, check_energy=True, progress=True, display=False),
+            )
+        self.assertIn('100.0%', buf.getvalue())
+        summary = str(sol)
+        self.assertIn('OdeSolution(', summary)
+        self.assertIn('energy_err', summary)
+        self.assertIn('invariants', summary)
+        self.assertIn('timing', summary)
+        self.assertTrue(hasattr(sol, 'wall_time'))
+
+    def test_implicit_simplified_newton_lu_on_stiff_system(self):
+        # Fast harmonic oscillator omega = 20 with large step h = 0.2 -> h * omega = 4 > 1
+        # Fixed-point iteration diverges/fails, exercising simplified Newton-LU path!
+        w = 20.0
+        hs = HamSys(
+            ndof=1,
+            y_dot=lambda t, y: np.array([w * y[1], -w * y[0]]),
+            hamiltonian=lambda t, y: 0.5 * w * (y[0] ** 2 + y[1] ** 2),
+        )
+        sol = hs.integrate(
+            np.array([1.0, 0.0]),
+            np.linspace(0.0, 2.0, 11),
+            Parameters(step=0.2, solver='GL6', tol=1e-12, check_energy=True, display=False),
+        )
+        self.assertLess(sol.err, 1e-12)
+
+    def test_integrate_ensemble_and_numba_guard(self):
+        hs = HamSys(
+            ndof=1,
+            y_dot=lambda t, y: np.array([y[1], -y[0]]),
+            hamiltonian=lambda t, y: 0.5 * (y[0] ** 2 + y[1] ** 2),
+        )
+        hs.set_separable_splitting(lambda p: p, lambda t, q: q)
+        ics = [np.array([float(k), 0.0]) for k in (1.0, 2.0, 3.0)]
+        t_eval = np.linspace(0.0, 1.0, 11)
+        params = Parameters(step=0.05, solver='BM4', check_energy=True, display=False)
+
+        sols_seq = hs.integrate_ensemble(ics, t_eval, params, max_workers=1)
+        sols_thr = hs.integrate_ensemble(ics, t_eval, params, max_workers=2, executor='thread')
+        self.assertEqual(len(sols_seq), 3)
+        self.assertEqual(len(sols_thr), 3)
+        for s1, s2 in zip(sols_seq, sols_thr):
+            np.testing.assert_allclose(s1.y, s2.y, atol=1e-14)
+            self.assertLess(s1.err, 1e-6)
+
+        with self.assertRaises(ValueError):
+            hs.integrate_ensemble(ics, t_eval, params, executor='invalid')
+
+        # Numba guard (unless numba is installed)
+        try:
+            import numba  # noqa: F401
+        except ImportError:
+            with self.assertRaises(ImportError):
+                make_numba_symplectic_stepper(SymplecticIntegrator('BM4', 0.1), lambda h, t, y: y, lambda h, t, y: y)
+
+    def test_plotting_helpers_with_mock_matplotlib(self):
+        hs = HamSys(
+            ndof=1,
+            y_dot=lambda t, y: np.array([y[1], -y[0]]),
+            hamiltonian=lambda t, y: 0.5 * (y[0] ** 2 + y[1] ** 2),
+            invariants={'H': lambda t, y: 0.5 * (y[0] ** 2 + y[1] ** 2)},
+        )
+        sol = hs.integrate(
+            np.array([1.0, 0.0]),
+            np.linspace(0.0, 2.0, 21),
+            Parameters(step=0.1, solver='GL4', check_energy=True, display=False),
+        )
+        fake_fig = mock.MagicMock()
+        fake_ax = mock.MagicMock()
+        fake_ax.figure = fake_fig
+        fake_plt = mock.MagicMock()
+        fake_plt.subplots.return_value = (fake_fig, fake_ax)
+
+        with mock.patch('pyhamsys.plotting._import_pyplot', return_value=fake_plt):
+            fig, ax = plot_phase_space(sol, mod=2 * np.pi)
+            self.assertIs(fig, fake_fig)
+            self.assertTrue(fake_ax.plot.called)
+
+            plot_energy_error(sol, hs, log=True)
+            self.assertTrue(fake_ax.semilogy.called)
+
+            plot_invariants(sol, hs, log=False)
+            self.assertTrue(fake_ax.legend.called)
+
+            sol_psi = OdeSolution(t=np.linspace(0, 1, 5), y=np.ones((8, 5), dtype=np.complex128))
+            plot_wavefunction(sol_psi, np.linspace(-1, 1, 8), mode='heatmap')
+            self.assertTrue(fake_ax.pcolormesh.called)
+            plot_wavefunction(sol_psi, np.linspace(-1, 1, 8), mode='snapshots')
+            with self.assertRaises(ValueError):
+                plot_wavefunction(sol_psi, np.linspace(-1, 1, 8), mode='invalid')
 
 
 if __name__ == '__main__':

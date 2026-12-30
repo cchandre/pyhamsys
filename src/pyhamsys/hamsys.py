@@ -949,8 +949,8 @@ class HamSys:
                         **kwargs,
                     )
 
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futures = [pool.submit(_run_one, z0_i) for z0_i in ic_list]
+                with ThreadPoolExecutor(max_workers=max_workers) as t_pool:
+                    futures = [t_pool.submit(_run_one, z0_i) for z0_i in ic_list]
                     for idx, fut in enumerate(futures):
                         results.append(fut.result())
                         pbar.update(idx + 1)
@@ -959,8 +959,8 @@ class HamSys:
                     (self, z0_i, t_eval, sub_params, events, exact_t_eval, store_trajectory, kwargs)
                     for z0_i in ic_list
                 ]
-                with ProcessPoolExecutor(max_workers=max_workers) as pool:
-                    for idx, res in enumerate(pool.map(_ensemble_worker, payloads, chunksize=chunksize)):
+                with ProcessPoolExecutor(max_workers=max_workers) as p_pool:
+                    for idx, res in enumerate(p_pool.map(_ensemble_worker, payloads, chunksize=chunksize)):
                         results.append(res)
                         pbar.update(idx + 1)
         finally:

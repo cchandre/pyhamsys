@@ -64,6 +64,7 @@ class TestExportsAndValidation(unittest.TestCase):
         self.assertEqual(pyhamsys.__version__, "1.0")
         self.assertEqual(pyhamsys.__date__, "2026-12-30")
         self.assertIn('GL4', IMPLICIT_METHODS)
+        self.assertIn('DOP853', IVP_METHODS)
         self.assertIs(pyhamsys.ImplicitSymplecticIntegrator, ImplicitSymplecticIntegrator)
         self.assertIs(pyhamsys.solve_ivp_symp_implicit, solve_ivp_symp_implicit)
         for name in (
